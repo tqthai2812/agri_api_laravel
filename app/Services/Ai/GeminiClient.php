@@ -2,156 +2,80 @@
 
 namespace App\Services\Ai;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use JsonException;
 
 class GeminiClient
 {
     public function __construct(private AiBudget $budget) {}
 
-    private function model(string $kind): string
+    public function structured(string $instruction, array $input, array $schema): array
     {
-        $model = (string) config("ai." . $kind . "_model");
-        if (!config("ai.key") || !preg_match('/^[a-zA-Z0-9._-]+$/D', $model)) {
-            throw new AiFault(
-                "service_unavailable",
-                "Trợ lý chưa được cấu hình đầy đủ. Bạn vui lòng liên hệ cửa hàng.",
-                503,
-            );
+        $model = (string) config('ai.chat_model');
+        $key = (string) config('ai.key');
+        if ($key === '' || !preg_match('/^[a-zA-Z0-9._-]+$/D', $model)) {
+            throw new AiFault('service_unavailable', 'Trợ lý chưa được cấu hình đầy đủ.', 503);
         }
-        return $model;
-    }
 
-    public function request(string $model, string $method, array $body): array
-    {
-        // URL chỉ do cấu hình backend quyết định; khóa nằm trong header, không nằm trong URL/log.
-        $timeout = $this->budget->timeout(
-            min(20, max(2, (int) config("ai.http_timeout", 12))),
-        );
+        $data = json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        if (strlen($data) > 160_000) {
+            throw new AiFault('service_unavailable', 'Danh mục tư vấn vượt giới hạn xử lý. Vui lòng liên hệ cửa hàng.', 503);
+        }
+
+        $timeout = $this->budget->timeout(min(20, max(2, (int) config('ai.http_timeout', 12))));
         try {
             $response = Http::acceptJson()
-                ->withHeaders(["x-goog-api-key" => config("ai.key")])
+                ->withHeaders(['x-goog-api-key' => $key])
                 ->connectTimeout(min(4, $timeout))
                 ->timeout($timeout)
-                ->post(
-                    "https://generativelanguage.googleapis.com/v1beta/models/" .
-                        $model .
-                        ":" .
-                        $method,
-                    $body,
-                );
-            if (!$response->successful()) {
-                throw new \RuntimeException(
-                    "Gemini HTTP " . $response->status(),
-                );
-            }
-            $json = $response->json();
-            if (!is_array($json)) {
-                throw new \RuntimeException("Invalid Gemini response");
-            }
-            return $json;
-        } catch (\Throwable $e) {
-            if ($e instanceof AiFault) {
-                throw $e;
-            }
-            throw new AiFault(
-                "service_unavailable",
-                "Dịch vụ tư vấn đang gián đoạn. Bạn thử lại sau ít phút nhé.",
-                503,
-            );
+                ->post("https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent", [
+                    'systemInstruction' => ['parts' => [['text' => $instruction]]],
+                    'contents' => [['role' => 'user', 'parts' => [['text' => $data]]]],
+                    'generationConfig' => [
+                        'responseMimeType' => 'application/json',
+                        'responseJsonSchema' => $schema,
+                        'maxOutputTokens' => min(4096, max(512, (int) config('ai.max_tokens', 1800))),
+                    ],
+                ]);
+        } catch (ConnectionException) {
+            throw new AiFault('service_unavailable', 'Chưa kết nối được dịch vụ tư vấn. Bạn thử lại sau nhé.', 503);
         }
+
+        if (!$response->successful()) {
+            // Chỉ ghi mã lỗi. Không ghi thông tin gửi cho nhà cung cấp.
+            Log::warning('Gemini generateContent failed', ['http_status' => $response->status()]);
+            throw new AiFault('service_unavailable', 'Dịch vụ tư vấn đang gián đoạn. Bạn thử lại sau nhé.', 503);
+        }
+
+        $candidate = $response->json('candidates.0');
+        $parts = $candidate['content']['parts'] ?? [];
+        if (($candidate['finishReason'] ?? null) !== 'STOP' || !is_array($parts)) {
+            throw $this->invalidResponse();
+        }
+
+        $output = '';
+        foreach ($parts as $part) {
+            if (is_array($part) && empty($part['thought']) && is_string($part['text'] ?? null)) {
+                $output .= $part['text'];
+            }
+        }
+
+        try {
+            $json = json_decode($output, true, 32, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            throw $this->invalidResponse();
+        }
+        if (!is_array($json) || array_is_list($json)) {
+            throw $this->invalidResponse();
+        }
+
+        return $json;
     }
 
-    public function generate(
-        array $contents,
-        array $functions,
-        string $system,
-    ): array {
-        $json = $this->request($this->model("chat"), "generateContent", [
-            "systemInstruction" => ["parts" => [["text" => $system]]],
-            "contents" => $contents,
-            "tools" => [["functionDeclarations" => $functions]],
-            "toolConfig" => ["functionCallingConfig" => ["mode" => "ANY"]],
-            "generationConfig" => [
-                "maxOutputTokens" => min(
-                    4096,
-                    max(512, (int) config("ai.max_tokens", 1800)),
-                ),
-            ],
-        ]);
-        $candidate = $json["candidates"][0] ?? [];
-        if (
-            ($candidate["finishReason"] ?? "") !== "STOP" ||
-            empty($candidate["content"]["parts"])
-        ) {
-            throw new AiFault(
-                "service_unavailable",
-                "Chưa thể hoàn tất câu trả lời. Bạn thử diễn đạt lại hoặc gửi lại nhé.",
-                503,
-            );
-        }
-        // Giữ nguyên TOÀN BỘ parts, thoughtSignature và functionCall.id trong vòng gọi công cụ.
-        return $candidate["content"];
-    }
-
-    public function embed(string $text, bool $query = false): array
+    private function invalidResponse(): AiFault
     {
-        $model = $this->model("embedding");
-        $dimensions = (int) config("ai.dimensions");
-        if ($dimensions < 1 || $dimensions > 3072) {
-            throw new AiFault(
-                "service_unavailable",
-                "Cấu hình tìm kiếm chưa phù hợp.",
-                503,
-            );
-        }
-        $body = [
-            "model" => "models/" . $model,
-            "content" => ["parts" => [["text" => $text]]],
-            "outputDimensionality" => $dimensions,
-        ];
-        if (str_starts_with($model, "gemini-embedding-001")) {
-            $body["taskType"] = $query
-                ? "RETRIEVAL_QUERY"
-                : "RETRIEVAL_DOCUMENT";
-        } else {
-            $body["content"]["parts"][0]["text"] = $query
-                ? "task: search result | query: " . $text
-                : "title: NFarmHouse | text: " . $text;
-        }
-        $values =
-            $this->request($model, "embedContent", $body)["embedding"][
-                "values"
-            ] ?? null;
-        if (
-            !is_array($values) ||
-            !array_is_list($values) ||
-            count($values) !== $dimensions
-        ) {
-            throw new AiFault(
-                "service_unavailable",
-                "Dịch vụ tìm kiếm trả dữ liệu chưa hợp lệ.",
-                503,
-            );
-        }
-        $norm = 0.0;
-        foreach ($values as $n) {
-            if ((!is_int($n) && !is_float($n)) || !is_finite((float) $n)) {
-                throw new AiFault(
-                    "service_unavailable",
-                    "Dữ liệu tìm kiếm chưa hợp lệ.",
-                    503,
-                );
-            }
-            $norm += $n * $n;
-        }
-        if (!is_finite($norm) || $norm <= 0) {
-            throw new AiFault(
-                "service_unavailable",
-                "Dữ liệu tìm kiếm chưa hợp lệ.",
-                503,
-            );
-        }
-        $norm = sqrt($norm);
-        return array_map(fn($n) => $n / $norm, $values);
+        return new AiFault('service_unavailable', 'Dịch vụ tư vấn trả dữ liệu chưa hợp lệ. Bạn thử lại nhé.', 503);
     }
 }

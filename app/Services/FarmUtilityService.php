@@ -229,7 +229,6 @@ class FarmUtilityService
             $guide
                 ->growthStages()
                 ->sync(array_fill_keys($ids, ["crop_id" => $crop->id]));
-            app(FarmKnowledgeState::class)->guideIds([$guide->id]);
 
             return $this->guideQuery()->findOrFail($guide->id);
         }, 3);
@@ -241,10 +240,6 @@ class FarmUtilityService
             $guide = ProductUsageGuide::query()
                 ->lockForUpdate()
                 ->findOrFail($guide->id);
-            app(\App\Services\Ai\AiIndexCoordinator::class)->forget(
-                "guide",
-                (int) $guide->id,
-            );
             $guide->delete(); // FK ghép tự xóa các liên kết giai đoạn.
         }, 3);
     }

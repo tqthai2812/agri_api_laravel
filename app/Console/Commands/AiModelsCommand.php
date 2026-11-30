@@ -40,16 +40,20 @@ class AiModelsCommand extends Command
                     return self::FAILURE;
                 }
                 foreach ($r->json("models", []) as $m) {
+                    $methods = $m["supportedGenerationMethods"] ?? [];
+                    if (!in_array("generateContent", $methods, true)) {
+                        continue;
+                    }
                     $rows[] = [
                         $m["name"] ?? "",
-                        implode(", ", $m["supportedGenerationMethods"] ?? []),
+                        implode(", ", $methods),
                     ];
                 }
                 $token = $r->json("nextPageToken");
             } while ($token && count($rows) < 5000);
             $this->table(["Model", "Phương thức hỗ trợ"], $rows);
             $this->line(
-                "Chọn model có generateContent cho chat; embedContent cho embedding. Cần quota/quyền sử dụng tương ứng.",
+                "Chọn model hỗ trợ đầu ra JSON có schema và có quyền gọi generateContent.",
             );
             return self::SUCCESS;
         } catch (\Throwable) {

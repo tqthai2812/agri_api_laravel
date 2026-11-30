@@ -1,7 +1,6 @@
 <?php
 
 use App\Http\Controllers\Client\V1\AiChatController;
-use App\Http\Controllers\Admin\V1\AiKnowledgeController;
 use Illuminate\Support\Facades\Route;
 
 // web bảo đảm guest cũng có session cookie và CSRF. Không require file này trong routes/api.php.
@@ -17,17 +16,4 @@ Route::prefix("api/v1")
             AiChatController::class,
             "destroy",
         ])->whereUuid("chatId");
-        Route::middleware("auth:sanctum")->group(function () {
-            Route::get("ai-knowledge", [
-                AiKnowledgeController::class,
-                "index",
-            ])->middleware("permission:ai-knowledge.view");
-            Route::post("ai-knowledge/reindex", [
-                AiKnowledgeController::class,
-                "reindex",
-            ])->middleware([
-                "permission:ai-knowledge.reindex",
-                "throttle:15,1",
-            ]);
-        });
     });

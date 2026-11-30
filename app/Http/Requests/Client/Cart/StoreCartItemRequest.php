@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Client\Cart;
 
+use App\Models\ProductPackage;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -28,7 +29,7 @@ class StoreCartItemRequest extends FormRequest
                 'required',
                 'integer',
                 'min:1',
-                'max:999',
+                'max:' . ProductPackage::MAX_ORDER_QUANTITY,
             ],
 
             // Giỏ và người sở hữu được xác định từ tài khoản đăng nhập.
@@ -48,7 +49,7 @@ class StoreCartItemRequest extends FormRequest
             'quantity.required' => 'Vui lòng nhập số lượng.',
             'quantity.integer' => 'Số lượng phải là số nguyên.',
             'quantity.min' => 'Số lượng phải lớn hơn 0.',
-            'quantity.max' => 'Số lượng mỗi lần thêm không được vượt quá 999.',
+            'quantity.max' => 'Số lượng vượt giới hạn giỏ hàng.',
 
             'cart_id.prohibited' => 'Không được tự chỉ định giỏ hàng.',
             'user_id.prohibited' => 'Không được tự chỉ định chủ sở hữu giỏ hàng.',

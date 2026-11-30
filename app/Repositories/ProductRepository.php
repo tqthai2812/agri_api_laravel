@@ -8,7 +8,6 @@ use App\Models\ProductImage;
 use App\Models\ProductPackage;
 use App\Models\ProductVariant;
 use App\Models\ProductUsageGuide;
-use App\Services\FarmKnowledgeState;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -118,7 +117,6 @@ class ProductRepository implements ProductRepositoryInterface
                 return false;
             }
             $updated = $product->update($data);
-            app(FarmKnowledgeState::class)->product($id);
             return $updated;
         }, 3);
     }
@@ -171,10 +169,6 @@ class ProductRepository implements ProductRepositoryInterface
             }
 
             // Các ảnh/biến thể/package được xóa bằng FK cascade.
-            app(\App\Services\Ai\AiIndexCoordinator::class)->forget(
-                "product",
-                (int) $product->id,
-            );
 
             return (bool) $product->delete();
         });
@@ -328,6 +322,7 @@ class ProductRepository implements ProductRepositoryInterface
                         "size",
                         "unit",
                         "price",
+                        "max_quantity_per_order",
                         "barcode",
                         "box_barcode",
                         "reorder_level",
@@ -376,7 +371,6 @@ class ProductRepository implements ProductRepositoryInterface
                     $variant->delete();
                 }
             }
-            app(FarmKnowledgeState::class)->product($productId);
         });
     }
 

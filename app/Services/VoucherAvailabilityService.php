@@ -1,11 +1,11 @@
 <?php
-
 namespace App\Services;
 
 use App\Models\Discount;
 use App\Models\InventoryLot;
 use App\Models\ProductPackage;
 use App\Support\InventoryLotReservations;
+use Closure;
 use Illuminate\Pagination\LengthAwarePaginator;
 
 final class VoucherAvailabilityService
@@ -24,24 +24,18 @@ final class VoucherAvailabilityService
             $info = InventoryLotReservations::describe($lot, $state);
             $available = $info['available_to_sell'];
             $physical = $allLots->get($lot->package_id, collect());
-            if (
-                !$package || !$package->variant?->product?->is_show
+            if (!$package || !$package->variant?->product?->is_show
                 || (int) $package->quantity_available !== (int) $physical->sum('quantity_on_hand')
-                || $physical->filter(fn($l) => OrderPickingPlan::eligible($l))->sum('quantity_on_hand') < $state['packages'][$lot->package_id]['reserved_quantity']
-            ) {
+                || $physical->filter(fn($l) => OrderPickingPlan::eligible($l))->sum('quantity_on_hand') < $state['packages'][$lot->package_id]['reserved_quantity']) {
                 $available = null;
             }
             $result[(int) $lot->id] = [
-                'id' => (int) $lot->id,
-                'package_id' => (int) $lot->package_id,
-                'lot_code' => $lot->lot_code,
-                'expires_on' => $lot->expires_on?->format('Y-m-d'),
+                'id' => (int) $lot->id, 'package_id' => (int) $lot->package_id,
+                'lot_code' => $lot->lot_code, 'expires_on' => $lot->expires_on?->format('Y-m-d'),
                 'product_id' => $package?->variant?->product?->id,
                 'product_name' => $package?->variant?->product?->product_name,
                 'variant_name' => $package?->variant?->variant_name,
-                'sku' => $package?->sku,
-                'size' => $package?->size,
-                'unit' => $package?->unit,
+                'sku' => $package?->sku, 'size' => $package?->size, 'unit' => $package?->unit,
                 'quantity_on_hand' => (int) $lot->quantity_on_hand,
                 'reserved_quantity' => (int) $info['reserved_quantity'],
                 'available_to_sell' => $available,
@@ -75,7 +69,7 @@ final class VoucherAvailabilityService
         }
     }
 
-    public function wallet(array $filters = []): LengthAwarePaginator
+    public function wallet(array $filters = [], ?Closure $unavailableReason = null): LengthAwarePaginator
     {
         // Public wallet never exposes account-specific codes, users, counters or costs.
         $rows = Discount::where('show_in_wallet', true)->whereNull('user_id')->where('is_active', true)
@@ -85,22 +79,31 @@ final class VoucherAvailabilityService
             ->when(!empty($filters['scope']), fn($q) => $q->where('discount_scope', $filters['scope']))
             ->orderBy('expire_date')->orderBy('id')->get();
         $this->decorate($rows);
-        $rows = $rows->filter(fn($d) => $d->voucher_status === 'available')->map(function ($d) {
+        $rows = $rows->filter(fn($d) => $d->voucher_status === 'available')->map(function ($d) use ($unavailableReason) {
             $lot = $d->voucher_lot;
             if ($lot) unset($lot['quantity_on_hand'], $lot['reserved_quantity'], $lot['available_to_sell'], $lot['stock_note']);
-            return [
-                'id' => $d->id,
-                'discount_code' => $d->discount_code,
+            $row = ['id' => $d->id, 'discount_code' => $d->discount_code,
                 'discount_description' => $d->discount_description,
-                'discount_scope' => $d->discount_scope ?? 'order',
-                'lot' => $lot,
+                'discount_scope' => $d->discount_scope ?? 'order', 'lot' => $lot,
                 'discount_percent' => (int) $d->discount_percent,
                 'max_discount_amount' => (float) $d->max_discount_amount,
                 'min_order_value' => (float) $d->min_order_value,
                 'starts_at' => $d->starts_at?->toDateTimeString(),
-                'expire_date' => $d->expire_date?->format('Y-m-d')
-            ];
+                'expire_date' => $d->expire_date?->format('Y-m-d')];
+
+            if ($unavailableReason !== null) {
+                $reason = $unavailableReason($d);
+                $row['can_apply'] = $reason === null;
+                $row['unavailable_reason'] = $reason;
+            }
+
+            return $row;
         })->values();
+
+        if ($unavailableReason !== null) {
+            $rows = $rows->sortByDesc('can_apply')->values();
+        }
+
         return $this->page($rows, $filters);
     }
 
@@ -121,12 +124,7 @@ final class VoucherAvailabilityService
     {
         $perPage = max(1, min(50, (int) ($filters['per_page'] ?? 12)));
         $page = max(1, (int) ($filters['page'] ?? 1));
-        return new LengthAwarePaginator(
-            $rows->forPage($page, $perPage)->values(),
-            $rows->count(),
-            $perPage,
-            $page,
-            ['path' => LengthAwarePaginator::resolveCurrentPath()]
-        );
+        return new LengthAwarePaginator($rows->forPage($page, $perPage)->values(), $rows->count(), $perPage, $page,
+            ['path' => LengthAwarePaginator::resolveCurrentPath()]);
     }
 }

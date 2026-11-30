@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\FarmUtility\CropRequest;
 use App\Http\Resources\CropResource;
 use App\Models\Crop;
-use App\Services\FarmKnowledgeState;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
@@ -63,7 +62,6 @@ class CropController extends Controller implements HasMiddleware
         $crop = DB::transaction(function () use ($request, $crop) {
             $crop = Crop::query()->lockForUpdate()->findOrFail($crop->id);
             $crop->update($request->validated());
-            app(FarmKnowledgeState::class)->crop($crop->id);
             return $crop;
         }, 3);
 

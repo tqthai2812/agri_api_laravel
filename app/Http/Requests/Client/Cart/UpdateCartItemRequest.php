@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Client\Cart;
 
+use App\Models\ProductPackage;
 use Illuminate\Foundation\Http\FormRequest;
 
 class UpdateCartItemRequest extends FormRequest
@@ -19,7 +20,7 @@ class UpdateCartItemRequest extends FormRequest
                 'required',
                 'integer',
                 'min:1',
-                'max:999',
+                'max:' . ProductPackage::MAX_ORDER_QUANTITY,
             ],
 
             'package_id' => ['prohibited'],
@@ -34,7 +35,7 @@ class UpdateCartItemRequest extends FormRequest
             'quantity.required' => 'Vui lòng nhập số lượng.',
             'quantity.integer' => 'Số lượng phải là số nguyên.',
             'quantity.min' => 'Số lượng phải lớn hơn 0.',
-            'quantity.max' => 'Số lượng cập nhật không được vượt quá 999.',
+            'quantity.max' => 'Số lượng vượt giới hạn giỏ hàng.',
 
             'package_id.prohibited' => 'Không được đổi quy cách của dòng giỏ hàng.',
             'cart_id.prohibited' => 'Không được chuyển dòng hàng sang giỏ khác.',

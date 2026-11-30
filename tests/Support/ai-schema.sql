@@ -77,25 +77,3 @@ FOREIGN KEY ("growth_stage_id", "crop_id") REFERENCES "crop_growth_stages" ("id"
 );
 CREATE INDEX "puggs_guide_crop_idx" ON "product_usage_guide_growth_stages" ("guide_id", "crop_id");
 CREATE INDEX "puggs_stage_crop_guide_idx" ON "product_usage_guide_growth_stages" ("growth_stage_id", "crop_id", "guide_id");
-CREATE TABLE "ai_knowledge_documents" (
-"id" INTEGER PRIMARY KEY AUTOINCREMENT,
-"product_id" INTEGER,
-"usage_guide_id" INTEGER,
-"chunk_index" INTEGER NOT NULL DEFAULT 0,
-"content_text" TEXT NOT NULL,
-"content_hash" TEXT NOT NULL,
-"vector_point_id" TEXT NOT NULL UNIQUE,
-"status" TEXT NOT NULL DEFAULT 'pending' CHECK ("status" IS NULL OR "status" IN ('pending','indexing','ready','failed')),
-"indexed_at" TEXT,
-"last_error" TEXT,
-"created_at" TEXT,
-"updated_at" TEXT,
-UNIQUE ("product_id", "chunk_index"),
-UNIQUE ("usage_guide_id", "chunk_index"),
-CONSTRAINT "akd_exact_source_check" CHECK ((product_id IS NOT NULL AND usage_guide_id IS NULL) OR (usage_guide_id IS NOT NULL AND product_id IS NULL)),
-CONSTRAINT "akd_content_not_blank" CHECK (CHAR_LENGTH(TRIM(content_text)) > 0),
-CONSTRAINT "akd_ready_has_indexed_at" CHECK (status <> 'ready' OR indexed_at IS NOT NULL),
-FOREIGN KEY ("product_id") REFERENCES "products" ("id") ON DELETE RESTRICT ON UPDATE NO ACTION,
-FOREIGN KEY ("usage_guide_id") REFERENCES "product_usage_guides" ("id") ON DELETE RESTRICT ON UPDATE NO ACTION
-);
-CREATE INDEX "akd_status_updated_idx" ON "ai_knowledge_documents" ("status", "updated_at");

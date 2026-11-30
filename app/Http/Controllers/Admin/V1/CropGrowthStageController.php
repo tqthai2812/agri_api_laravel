@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\FarmUtility\CropGrowthStageRequest;
 use App\Http\Resources\CropGrowthStageResource;
 use App\Models\{Crop, CropGrowthStage};
-use App\Services\FarmKnowledgeState;
 use Illuminate\Http\{JsonResponse, Request};
 use Illuminate\Routing\Controllers\{HasMiddleware, Middleware};
 use Illuminate\Support\Facades\DB;
@@ -65,7 +64,6 @@ class CropGrowthStageController extends Controller implements HasMiddleware
                 throw ValidationException::withMessages(['crop_id' => ['Giai đoạn đang gắn với hướng dẫn; không thể chuyển sang cây khác.']]);
             }
             $stage->fill($data)->save();
-            app(FarmKnowledgeState::class)->guideIds($stage->usageGuides()->select('product_usage_guides.id'));
 
             return $stage;
         }, 3);

@@ -102,6 +102,8 @@ class ProductResource extends JsonResource
                             if ($package) {
                                 $packageData['reorder_level'] =
                                     (int) $package->reorder_level;
+                                $packageData['max_quantity_per_order'] =
+                                    $package->max_quantity_per_order;
                             }
 
                             return $packageData;

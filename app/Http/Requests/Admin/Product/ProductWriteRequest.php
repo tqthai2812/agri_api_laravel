@@ -162,6 +162,13 @@ abstract class ProductWriteRequest extends FormRequest
                 'min:0',
                 'max:2147483647',
             ],
+            'variants.*.packages.*.max_quantity_per_order' => [
+                'sometimes',
+                'required',
+                'integer',
+                'min:1',
+                'max:' . ProductPackage::MAX_ORDER_QUANTITY,
+            ],
             'variants.*.packages.*.reorder_level' => [
                 'sometimes',
                 'required',
@@ -336,6 +343,14 @@ abstract class ProductWriteRequest extends FormRequest
             'Quy cách chỉ được có tối đa 2 chữ số thập phân.',
             'variants.*.packages.*.price.regex' =>
             'Giá chỉ được có tối đa 2 chữ số thập phân.',
+            'variants.*.packages.*.max_quantity_per_order.required' =>
+            'Vui lòng nhập số lượng tối đa mỗi đơn.',
+            'variants.*.packages.*.max_quantity_per_order.integer' =>
+            'Số lượng tối đa mỗi đơn phải là số nguyên.',
+            'variants.*.packages.*.max_quantity_per_order.min' =>
+            'Số lượng tối đa mỗi đơn phải từ :min trở lên.',
+            'variants.*.packages.*.max_quantity_per_order.max' =>
+            'Số lượng tối đa mỗi đơn không được vượt quá :max.',
             'images.max' => 'Chỉ được tải lên tối đa 8 ảnh.',
             'images.*.max' => 'Mỗi ảnh không được vượt quá 5MB.',
             'images.*.mimes' => 'Ảnh phải là jpg, jpeg, png hoặc webp.',

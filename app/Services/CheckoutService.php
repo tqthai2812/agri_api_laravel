@@ -21,8 +21,10 @@ use App\Models\StockReservation;
 use App\Models\User;
 use App\Support\OrderMoney;
 use App\Support\OrderRelations;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 
 class CheckoutService implements CheckoutServiceInterface
@@ -32,7 +34,8 @@ class CheckoutService implements CheckoutServiceInterface
         protected OrderStockServiceInterface $stockService,
         protected LocationServiceInterface $locationService,
         protected VnpayService $vnpay,
-        protected CheckoutLotDiscountService $lotDiscount
+        protected CheckoutLotDiscountService $lotDiscount,
+        protected VoucherAvailabilityService $voucherAvailability
     ) {}
     public function options(User $user): array
     {
@@ -76,9 +79,57 @@ class CheckoutService implements CheckoutServiceInterface
     }
     public function preview(User $user, array $data): array
     {
+        if (isset($data['voucher_page'])) {
+            return ['vouchers' => $this->voucherPage($user, $data)];
+        }
+
         $summary = $this->buildSummary($user, $data, false);
         return $summary['public'];
     }
+
+    private function voucherPage(User $user, array $data): LengthAwarePaginator
+    {
+        $filters = $data['voucher_page'];
+
+        try {
+            $context = $this->checkoutContext($user, $data, false);
+        } catch (ValidationException $exception) {
+            $reason = self::validationReason($exception);
+            return $this->voucherAvailability->wallet($filters, static fn() => $reason);
+        }
+
+        $items = $context['items'];
+        $subtotal = $context['subtotal_cents'];
+        $delivery = $context['delivery'];
+        $inventory = null;
+
+        return $this->voucherAvailability->wallet(
+            $filters,
+            function (Discount $discount) use ($user, $items, $subtotal, $delivery, &$inventory): ?string {
+                try {
+                    if ($inventory === null && $discount->discount_scope === 'lot') {
+                        $inventory = $this->lotDiscount->previewInventory($items);
+                    }
+
+                    $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, false, $inventory);
+                    $net = $subtotal - $quote['cents'];
+                    $this->assertDeliveryMinimum($delivery, $net);
+                    OrderMoney::assertOrderAmount(
+                        OrderMoney::add($net, OrderMoney::cents($delivery->base_price))
+                    );
+                    return null;
+                } catch (ValidationException $exception) {
+                    return self::validationReason($exception);
+                }
+            }
+        );
+    }
+
+    private static function validationReason(ValidationException $exception): string
+    {
+        return array_values($exception->errors())[0][0] ?? $exception->getMessage();
+    }
+
     public function checkout(User $user, array $data): array
     {
         $method = $data['payment_method'] ?? '';
@@ -201,7 +252,7 @@ class CheckoutService implements CheckoutServiceInterface
             ];
         }, 3);
     }
-    private function buildSummary(
+    private function checkoutContext(
         User $user,
         array $data,
         bool $lock
@@ -214,6 +265,12 @@ class CheckoutService implements CheckoutServiceInterface
             $this->fail(
                 'cart_item_ids',
                 'Vui lòng chọn dòng hàng.'
+            );
+        }
+        if (count($ids) > CartService::MAX_CHECKOUT_ITEMS) {
+            $this->fail(
+                'cart_item_ids',
+                'Mỗi đơn hàng được chọn tối đa ' . CartService::MAX_CHECKOUT_ITEMS . ' dòng hàng.'
             );
         }
         $cart = $lock
@@ -255,6 +312,19 @@ class CheckoutService implements CheckoutServiceInterface
                 $this->fail(
                     'cart_item_ids',
                     "SKU {$package->sku} không đủ hàng có thể bán."
+                );
+            }
+            $limit = (int) $package->max_quantity_per_order;
+            if ($limit < 1) {
+                $this->fail(
+                    'cart_item_ids',
+                    "SKU {$package->sku} chưa có giới hạn đặt hàng hợp lệ."
+                );
+            }
+            if ($quantity > $limit) {
+                $this->fail(
+                    'cart_item_ids',
+                    "SKU {$package->sku} được đặt tối đa {$limit} sản phẩm mỗi đơn. Vui lòng giảm số lượng trong giỏ."
                 );
             }
         }
@@ -299,6 +369,30 @@ class CheckoutService implements CheckoutServiceInterface
             );
         }
         $this->assertRegion($delivery, $address);
+
+        return [
+            'cart' => $cart,
+            'items' => $items,
+            'ids' => $ids,
+            'address' => $address,
+            'delivery' => $delivery,
+            'subtotal_cents' => $subtotal,
+            'total_quantity' => $totalQuantity,
+        ];
+    }
+
+    private function buildSummary(User $user, array $data, bool $lock): array
+    {
+        [
+            'cart' => $cart,
+            'items' => $items,
+            'ids' => $ids,
+            'address' => $address,
+            'delivery' => $delivery,
+            'subtotal_cents' => $subtotal,
+            'total_quantity' => $totalQuantity,
+        ] = $this->checkoutContext($user, $data, $lock);
+
         $discount = null;
         $discountCents = 0;
         $discountBases = [];
@@ -306,78 +400,32 @@ class CheckoutService implements CheckoutServiceInterface
         $discountBase = $subtotal;
         $discountQuantities = [];
         $discountLotCode = null;
-        if (!empty($data['discount_code'])) {
+        $discountCode = strtoupper(trim($data['discount_code'] ?? ''));
+        if ($discountCode !== '') {
             $query = Discount::query()
-                ->where(
-                    'discount_code',
-                    strtoupper(trim($data['discount_code']))
-                );
+                ->where('discount_code', $discountCode);
             if ($lock) {
                 $query->lockForUpdate();
             }
             $discount = $query->first();
-            if (
-                !$discount
-                || !$discount->is_active
-                || !in_array($discount->discount_scope ?? 'order', ['order', 'lot'], true)
-                || (($discount->discount_scope ?? 'order') === 'order' && $discount->lot_id !== null)
-                || ($discount->discount_scope === 'lot' && $discount->lot_id === null)
-                || ($discount->starts_at !== null && Carbon::parse($discount->starts_at)->isFuture())
-                || !$discount->expire_date
-                || $discount->expire_date->toDateString() < now()->toDateString()
-                || (
-                    $discount->user_id !== null
-                    && (int) $discount->user_id !== (int) $user->id
-                )
-                || (
-                    $discount->usage_limit !== null
-                    && (int) $discount->used_count >= (int) $discount->usage_limit
-                )
-            ) {
+            if (!$discount) {
                 $this->fail(
                     'discount_code',
                     'Mã giảm giá không hợp lệ, đã hết hạn hoặc hết lượt.'
                 );
             }
-            $percent = (int) $discount->discount_percent;
-            if ($percent < 1 || $percent > 100) {
-                $this->fail(
-                    'discount_code',
-                    'Phần trăm giảm giá không hợp lệ.'
-                );
+
+            $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, $lock);
+            $discountCents = $quote['cents'];
+            $discountBase = $quote['base'];
+            if ($quote['lot'] !== null) {
+                $discountBases = $quote['lot']['bases'];
+                $discountQuantities = $quote['lot']['quantities'];
+                $discountLotCode = $quote['lot']['lot_code'];
             }
-            if ($discount->discount_scope === 'lot') {
-                $lotResult = $this->lotDiscount->bases($items, $discount, $lock);
-                $discountBases = $lotResult['bases'];
-                $discountQuantities = $lotResult['quantities'];
-                $discountLotCode = $lotResult['lot_code'];
-                $discountBase = array_sum($discountBases);
-            }
-            // Scope order: all merchandise. Scope lot: only the FEFO quantity from its lot.
-            // Shipping and other lots/SKUs never help a lot voucher meet its minimum.
-            if ($discountBase < OrderMoney::cents($discount->min_order_value)) {
-                $this->fail(
-                    'discount_code',
-                    $discount->discount_scope === 'lot'
-                        ? 'Chưa đạt mức tiền hàng từ lô áp dụng tối thiểu của mã xả kho.'
-                        : 'Chưa đạt mức tiền hàng tối thiểu của mã giảm giá.'
-                );
-            }
-            // Làm tròn half-up đến 2 chữ số thập phân.
-            $discountCents = min(
-                intdiv($discountBase * $percent + 50, 100),
-                OrderMoney::cents($discount->max_discount_amount),
-                $discountBase
-            );
         }
         $net = $subtotal - $discountCents;
-        $minimum = OrderMoney::cents($delivery->min_order_amount);
-        if ($net < $minimum) {
-            $this->fail(
-                'delivery_id',
-                'Tiền hàng sau giảm giá chưa đạt mức tối thiểu của phương thức giao hàng.'
-            );
-        }
+        $this->assertDeliveryMinimum($delivery, $net);
         // Phí cố định theo phương thức.
         // min_order_amount là điều kiện áp dụng, không phải ngưỡng miễn phí.
         $deliveryCents = OrderMoney::cents($delivery->base_price);
@@ -436,6 +484,70 @@ class CheckoutService implements CheckoutServiceInterface
             ],
         ];
     }
+
+    private function quoteDiscount(
+        User $user,
+        Discount $discount,
+        Collection $items,
+        int $subtotal,
+        bool $lock,
+        ?array $inventory = null
+    ): array {
+        $scope = $discount->discount_scope ?? 'order';
+        if (
+            !$discount->is_active
+            || !in_array($scope, ['order', 'lot'], true)
+            || ($scope === 'order' && $discount->lot_id !== null)
+            || ($scope === 'lot' && $discount->lot_id === null)
+            || ($discount->starts_at !== null && Carbon::parse($discount->starts_at)->isFuture())
+            || !$discount->expire_date
+            || $discount->expire_date->toDateString() < now()->toDateString()
+            || ($discount->user_id !== null && (int) $discount->user_id !== (int) $user->id)
+            || ($discount->usage_limit !== null && (int) $discount->used_count >= (int) $discount->usage_limit)
+        ) {
+            $this->fail('discount_code', 'Mã giảm giá không hợp lệ, đã hết hạn hoặc hết lượt.');
+        }
+
+        $percent = (int) $discount->discount_percent;
+        if ($percent < 1 || $percent > 100) {
+            $this->fail('discount_code', 'Phần trăm giảm giá không hợp lệ.');
+        }
+
+        // Mã xả kho tính riêng số lượng sẽ xuất từ lô được gắn với voucher.
+        $lot = $scope === 'lot'
+            ? $this->lotDiscount->bases($items, $discount, $lock, $inventory)
+            : null;
+        $base = $lot === null ? $subtotal : array_sum($lot['bases']);
+        if ($base < OrderMoney::cents($discount->min_order_value)) {
+            $this->fail(
+                'discount_code',
+                $scope === 'lot'
+                    ? 'Chưa đạt mức tiền hàng từ lô áp dụng tối thiểu của mã xả kho.'
+                    : 'Chưa đạt mức tiền hàng tối thiểu của mã giảm giá.'
+            );
+        }
+
+        return [
+            'cents' => min(
+                intdiv($base * $percent + 50, 100),
+                OrderMoney::cents($discount->max_discount_amount),
+                $base
+            ),
+            'base' => $base,
+            'lot' => $lot,
+        ];
+    }
+
+    private function assertDeliveryMinimum(DeliveryMethod $delivery, int $net): void
+    {
+        if ($net < OrderMoney::cents($delivery->min_order_amount)) {
+            $this->fail(
+                'delivery_id',
+                'Tiền hàng sau giảm giá chưa đạt mức tối thiểu của phương thức giao hàng.'
+            );
+        }
+    }
+
     private function resolveAddress(
         User $user,
         array $data,

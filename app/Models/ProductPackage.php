@@ -13,6 +13,13 @@ class ProductPackage extends Model
 
     protected $table = 'product_packages';
 
+    public const DEFAULT_MAX_QUANTITY_PER_ORDER = 999;
+    public const MAX_ORDER_QUANTITY = 2_147_483_647;
+
+    protected $attributes = [
+        'max_quantity_per_order' => self::DEFAULT_MAX_QUANTITY_PER_ORDER,
+    ];
+
     protected $fillable = [
         'variant_id',
         'sku',
@@ -20,6 +27,7 @@ class ProductPackage extends Model
         'unit',
         'price',
         'quantity_available',
+        'max_quantity_per_order',
         'barcode',
         'box_barcode',
         'reorder_level',
@@ -29,6 +37,7 @@ class ProductPackage extends Model
         'size' => 'decimal:2',
         'price' => 'decimal:2',
         'quantity_available' => 'integer',
+        'max_quantity_per_order' => 'integer',
         'reorder_level' => 'integer',
     ];
 

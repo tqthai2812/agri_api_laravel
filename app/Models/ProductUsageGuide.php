@@ -6,7 +6,6 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ProductUsageGuide extends Model
 {
@@ -60,11 +59,6 @@ class ProductUsageGuide extends Model
     {
         return $this->belongsToMany(CropGrowthStage::class, 'product_usage_guide_growth_stages', 'guide_id', 'growth_stage_id')
             ->using(ProductUsageGuideGrowthStage::class)->withPivot('crop_id')->orderBy('sort_order')->orderBy('crop_growth_stages.id');
-    }
-
-    public function knowledgeDocuments(): HasMany
-    {
-        return $this->hasMany(AiKnowledgeDocument::class, 'usage_guide_id');
     }
 
     public function crop(): BelongsTo

@@ -24,6 +24,7 @@ class CartItemResource extends JsonResource
 
         $available = $package?->getAttribute('available_to_sell');
         $available = $available === null ? null : (int) $available;
+        $limit = $package?->max_quantity_per_order;
 
         $quantity = (int) $this->quantity;
 
@@ -66,8 +67,10 @@ class CartItemResource extends JsonResource
             'can_checkout' => $product
                 && (bool) $product->is_show
                 && $available !== null
+                && $limit !== null
                 && $quantity > 0
-                && $quantity <= $available,
+                && $quantity <= $available
+                && $quantity <= $limit,
 
             'package' => $package ? [
                 'id' => $package->id,
@@ -77,6 +80,7 @@ class CartItemResource extends JsonResource
                 'price' => (float) $package->price,
                 'quantity_available' => (int) $package->quantity_available,
                 'available_to_sell' => $available,
+                'max_quantity_per_order' => $limit,
                 'variant' => $variantData,
             ] : null,
 

@@ -206,6 +206,9 @@ class AiChatSessions
                 "message" => $answer,
                 "expires_in" => $this->ttl(),
             ];
+            if ($answer['status'] === 'no_match') {
+                $response['matched'] = null;
+            }
             $state["messages"][] = [
                 "id" => $mid,
                 "role" => "user",
@@ -226,6 +229,7 @@ class AiChatSessions
                     "last_query",
                     "offered_options",
                     "pending_question",
+                    "pending_plan",
                 ]
                 as $key
             ) {

@@ -35,6 +35,7 @@ $app->instance(
     ]),
 );
 $app->instance("events", new Dispatcher($app));
+$app->instance("files", new \Illuminate\Filesystem\Filesystem());
 $capsule = new Capsule($app);
 $capsule->addConnection([
     "driver" => "sqlite",
@@ -107,6 +108,7 @@ $schema->create("product_packages", function (Blueprint $t) {
     $t->string("unit");
     $t->decimal("price", 12, 2);
     $t->unsignedInteger("quantity_available")->default(0);
+    $t->unsignedInteger("max_quantity_per_order")->default(999);
     $t->unsignedInteger("reorder_level")->default(5);
     $t->timestamps();
 });
@@ -155,52 +157,15 @@ spl_autoload_register(
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Cache\CacheManager;
-use Illuminate\Contracts\Bus\Dispatcher as DispatcherContract;
-use Illuminate\Bus\BusServiceProvider;
-use Illuminate\Queue\QueueServiceProvider;
-use Illuminate\Database\DatabaseTransactionsManager;
 use Illuminate\Http\Client\Factory as HttpFactory;
-$source = $projectRoot;
-spl_autoload_register(
-    function ($class) use ($source) {
-        if (str_starts_with($class, "App\\")) {
-            $p =
-                $source .
-                "/app/" .
-                str_replace("\\", "/", substr($class, 4)) .
-                ".php";
-            if (is_file($p)) {
-                require $p;
-            }
-        }
-    },
-    true,
-    true,
-);
 $app["config"]->set("ai", require $source . "/config/ai.php");
 $app["config"]->set("ai.key", "fixture-test-key-not-a-secret");
 $app["config"]->set("ai.chat_model", "fixture-chat");
 $app["config"]->set("ai.cache_store", "array");
-$app["config"]->set("ai.queue_connection", "database");
-$app["config"]->set("ai.dimensions", 3);
-$app["config"]->set("ai.collection", "fixture_collection");
 $app["config"]->set("app.key", "fixture-key");
 $app["config"]->set("cache", [
     "default" => "array",
     "stores" => ["array" => ["driver" => "array", "serialize" => false]],
-]);
-$app["config"]->set("queue", [
-    "default" => "database",
-    "connections" => [
-        "database" => [
-            "driver" => "database",
-            "connection" => "default",
-            "table" => "jobs",
-            "queue" => "ai",
-            "retry_after" => 120,
-            "after_commit" => false,
-        ],
-    ],
 ]);
 $app->instance("cache", new CacheManager($app));
 $app->bind("cache.store", fn() => $app["cache"]->store());
@@ -213,19 +178,7 @@ $app->scoped(
     \App\Services\Ai\AiBudget::class,
     fn() => new \App\Services\Ai\AiBudget(),
 );
-$app->instance("db.transactions", new DatabaseTransactionsManager());
-$capsule->getConnection()->setTransactionManager($app["db.transactions"]);
-(new QueueServiceProvider($app))->register();
-(new BusServiceProvider($app))->register();
-$schema->create("jobs", function (Blueprint $t) {
-    $t->id();
-    $t->string("queue");
-    $t->longText("payload");
-    $t->unsignedTinyInteger("attempts");
-    $t->unsignedInteger("reserved_at")->nullable();
-    $t->unsignedInteger("available_at");
-    $t->unsignedInteger("created_at");
-});
+\Illuminate\Support\Facades\Log::swap(new \Psr\Log\NullLogger());
 $schema->table("products", function (Blueprint $t) {
     $t->string("brand")->nullable();
     $t->text("description")->nullable();
@@ -283,6 +236,7 @@ DB::table("product_packages")->insert([
         "unit" => "ml",
         "price" => "120000.00",
         "quantity_available" => 999,
+        "max_quantity_per_order" => 3,
     ],
     [
         "id" => 2,
@@ -292,6 +246,7 @@ DB::table("product_packages")->insert([
         "unit" => "ml",
         "price" => "70000.00",
         "quantity_available" => 999,
+        "max_quantity_per_order" => 999,
     ],
     [
         "id" => 3,
@@ -301,6 +256,7 @@ DB::table("product_packages")->insert([
         "unit" => "ml",
         "price" => "50000.00",
         "quantity_available" => 999,
+        "max_quantity_per_order" => 999,
     ],
 ]);
 DB::table("inventory_lots")->insert([

@@ -7,15 +7,10 @@ use App\Services\Ai\{
     AiFault,
     AiChatEngine,
     AiChatSessions,
-    AiIndexCoordinator,
-    AiDocumentBuilder,
-    AiRetrieval,
     AiTools,
     GeminiClient,
-    QdrantClient,
     AiBudget,
 };
-use App\Jobs\Ai\IndexAiDocument;
 use App\Support\AiDecimal as D;
 use Illuminate\Support\Facades\{DB, Http, Cache, Facade};
 use Illuminate\Http\Client\Factory;
@@ -70,6 +65,7 @@ function fakeHttp($callback)
     global $app;
     $app->instance(Factory::class, new Factory());
     Facade::clearResolvedInstance(Factory::class);
+    Http::preventStrayRequests();
     Http::fake($callback);
 }
 $catalog = app(AiCatalog::class);
@@ -101,6 +97,8 @@ test("Reject exponent, comma, negative, zero input", function () {
 test("ATS uses eligible lots minus active holds", function () use ($catalog) {
     $c = $catalog->card(1);
     eq($c["available_to_sell"], 6);
+    eq($c["max_quantity_per_order"], 3);
+    eq($catalog->card(2)["max_quantity_per_order"], 999);
     yes(!isset($c["quantity_available"]));
     yes(!isset($c["cost_price"]));
 });
@@ -343,188 +341,6 @@ test("Insufficient stock separated from unknown quantities", function () use (
     eq($c["status"], "stock_insufficient");
     eq($c["packages_min"], "25");
 });
-test("Document hash includes context but no price or stock", function () {
-    $b = app(AiDocumentBuilder::class);
-    $before = $b->currentHash("product", 1, 0);
-    DB::table("product_packages")
-        ->where("id", 1)
-        ->update(["price" => "123456.78"]);
-    eq($b->currentHash("product", 1, 0), $before);
-    DB::table("product_packages")
-        ->where("id", 1)
-        ->update(["price" => "120000.00"]);
-    $text = $b->chunks("guide", 1)[0];
-    yes(str_contains($text, "fixture://"));
-    yes(str_contains($text, "Công dụng thử A"));
-    yes(!str_contains($text, "120000.00"));
-});
-test(
-    "Index jobs only dispatched after commit; rollback has no job",
-    function () {
-        $before = DB::table("jobs")->count();
-        DB::beginTransaction();
-        app(AiIndexCoordinator::class)->touch("product", 1);
-        eq(DB::table("jobs")->count(), $before);
-        DB::rollBack();
-        eq(DB::table("jobs")->count(), $before);
-        DB::beginTransaction();
-        app(AiIndexCoordinator::class)->touch("guide", 1);
-        eq(DB::table("jobs")->count(), $before);
-        DB::commit();
-        yes(DB::table("jobs")->count() > $before);
-    },
-);
-test("Build source creates exact twelve-column documents", function () {
-    app(AiIndexCoordinator::class)->build(
-        "guide",
-        1,
-        app(AiDocumentBuilder::class),
-    );
-    $doc = DB::table("ai_knowledge_documents")
-        ->where("usage_guide_id", 1)
-        ->first();
-    yes($doc !== null);
-    eq(count((array) $doc), 12);
-    eq($doc->product_id, null);
-    eq($doc->status, "pending");
-    eq($doc->content_hash, hash("sha256", $doc->content_text));
-});
-test("Stale UUID job does not publish", function () {
-    fakeHttp(
-        fn() => throw new RuntimeException("Stale job must not make HTTP"),
-    );
-    $doc = DB::table("ai_knowledge_documents")
-        ->where("usage_guide_id", 1)
-        ->first();
-    $job = new IndexAiDocument(
-        $doc->id,
-        "00000000-0000-4000-8000-000000000000",
-        $doc->content_hash,
-        AiDocumentBuilder::fingerprint(),
-    );
-    $job->handle(
-        app(GeminiClient::class),
-        app(QdrantClient::class),
-        app(AiDocumentBuilder::class),
-    );
-    eq(
-        DB::table("ai_knowledge_documents")
-            ->where("id", $doc->id)
-            ->value("status"),
-        "pending",
-    );
-});
-test(
-    "CAS prevents in-flight old job overwriting newer token and deletes old point",
-    function () {
-        $doc = DB::table("ai_knowledge_documents")
-            ->where("usage_guide_id", 1)
-            ->first();
-        $uuid = (string) Str::uuid();
-        $deleted = [];
-        fakeHttp(function ($r) use ($doc, $uuid, &$deleted) {
-            if (str_contains($r->url(), ":embedContent")) {
-                return Http::response(["embedding" => ["values" => [1, 2, 3]]]);
-            }
-            if (str_contains($r->url(), "/points/delete")) {
-                $deleted = $r["points"];
-                return Http::response(["result" => ["status" => "completed"]]);
-            }
-            DB::table("ai_knowledge_documents")
-                ->where("id", $doc->id)
-                ->update(["vector_point_id" => $uuid, "status" => "pending"]);
-            return Http::response(["result" => ["status" => "completed"]]);
-        });
-        $job = new IndexAiDocument(
-            $doc->id,
-            $doc->vector_point_id,
-            $doc->content_hash,
-            AiDocumentBuilder::fingerprint(),
-        );
-        $job->handle(
-            app(GeminiClient::class),
-            app(QdrantClient::class),
-            app(AiDocumentBuilder::class),
-        );
-        eq(
-            DB::table("ai_knowledge_documents")
-                ->where("id", $doc->id)
-                ->value("vector_point_id"),
-            $uuid,
-        );
-        eq(
-            DB::table("ai_knowledge_documents")
-                ->where("id", $doc->id)
-                ->value("status"),
-            "pending",
-        );
-        eq($deleted, [$doc->vector_point_id]);
-    },
-);
-test("Embedding validates dimensions and normalizes", function () {
-    fakeHttp(fn() => Http::response(["embedding" => ["values" => [3, 4, 0]]]));
-    $v = app(GeminiClient::class)->embed("fixture");
-    eq(count($v), 3);
-    eq($v[0], 0.6);
-    eq($v[1], 0.8);
-    fakeHttp(fn() => Http::response(["embedding" => ["values" => [1, 2]]]));
-    fault(
-        fn() => app(GeminiClient::class)->embed("fixture"),
-        "service_unavailable",
-    );
-});
-test(
-    "Vector source must be ready, current UUID, hash, and active",
-    function () {
-        $doc = DB::table("ai_knowledge_documents")
-            ->where("usage_guide_id", 1)
-            ->first();
-        fakeHttp(function ($r) use ($doc) {
-            if (str_contains($r->url(), ":embedContent")) {
-                return Http::response(["embedding" => ["values" => [1, 2, 3]]]);
-            }
-            return Http::response([
-                "result" => [
-                    "points" => [
-                        [
-                            "id" => $doc->vector_point_id,
-                            "payload" => [
-                                "hash" => $doc->content_hash,
-                                "fingerprint" => AiDocumentBuilder::fingerprint(),
-                            ],
-                        ],
-                    ],
-                ],
-            ]);
-        });
-        $r = app(AiRetrieval::class);
-        eq($r->packages("fixture"), []);
-        DB::table("ai_knowledge_documents")
-            ->where("id", $doc->id)
-            ->update(["status" => "ready", "indexed_at" => now()]);
-        yes(in_array(1, $r->packages("fixture"), true));
-        DB::table("product_usage_guides")
-            ->where("id", 1)
-            ->update(["is_active" => false]);
-        eq($r->packages("fixture"), []);
-        DB::table("product_usage_guides")
-            ->where("id", 1)
-            ->update(["is_active" => true]);
-    },
-);
-test("SQL remains usable when embedding service fails", function () use (
-    $catalog,
-) {
-    fakeHttp(fn() => Http::response(["error" => "fixture"], 503));
-    $r = $catalog->search(
-        "Sản phẩm kiểm thử A",
-        [],
-        "semantic",
-        app(AiRetrieval::class),
-    );
-    yes(count($r["cards"]) > 0);
-    eq($r["semantic_degraded"], true);
-});
 test("Tools deny arbitrary function and URL/SQL parameters", function () {
     $t = app(AiTools::class);
     fault(
@@ -567,106 +383,6 @@ test("Cheaper preserves confirmed filter", function () {
         "mode" => "cheaper",
     ]);
     eq(array_column($r["cards"], "package_id"), [2]);
-});
-test(
-    "Gemini function loop preserves original parts, signatures and call IDs",
-    function () {
-        $counter = 0;
-        $second = null;
-        fakeHttp(function ($r) use (&$counter, &$second) {
-            $counter++;
-            if ($counter === 1) {
-                return Http::response([
-                    "candidates" => [
-                        [
-                            "finishReason" => "STOP",
-                            "content" => [
-                                "role" => "model",
-                                "parts" => [
-                                    [
-                                        "functionCall" => [
-                                            "id" => "call_fixture",
-                                            "name" => "get_product_details",
-                                            "args" => ["package_id" => 1],
-                                        ],
-                                        "thoughtSignature" =>
-                                            "opaque-signature-fixture",
-                                    ],
-                                ],
-                            ],
-                        ],
-                    ],
-                ]);
-            }
-            $second = $r->data();
-            return Http::response([
-                "candidates" => [
-                    [
-                        "finishReason" => "STOP",
-                        "content" => [
-                            "role" => "model",
-                            "parts" => [
-                                [
-                                    "functionCall" => [
-                                        "name" => "finish_response",
-                                        "args" => [
-                                            "status" => "ok",
-                                            "text" =>
-                                                "Bạn xem thông tin hiện tại trong thẻ nhé.",
-                                            "package_ids" => [1],
-                                        ],
-                                    ],
-                                ],
-                            ],
-                        ],
-                    ],
-                ],
-            ]);
-        });
-        $r = app(AiChatEngine::class)->answer(
-            ["turns" => []],
-            "giá sản phẩm",
-            null,
-        );
-        eq(count($r["answer"]["cards"]), 1);
-        eq(
-            $second["contents"][1]["parts"][0]["thoughtSignature"],
-            "opaque-signature-fixture",
-        );
-        eq(
-            $second["contents"][2]["parts"][0]["functionResponse"]["id"],
-            "call_fixture",
-        );
-        eq($counter, 2);
-    },
-);
-test("Function loop is bounded", function () {
-    fakeHttp(
-        fn() => Http::response([
-            "candidates" => [
-                [
-                    "finishReason" => "STOP",
-                    "content" => [
-                        "role" => "model",
-                        "parts" => [
-                            [
-                                "functionCall" => [
-                                    "name" => "get_product_details",
-                                    "args" => ["package_id" => 1],
-                                ],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-        ]),
-    );
-    config(["ai.max_tool_steps" => 2]);
-    fault(
-        fn() => app(AiChatEngine::class)->answer([], "fixture", null),
-        "service_unavailable",
-    );
-    config(["ai.max_tool_steps" => 8]);
 });
 function fixtureEngine(): AiChatEngine
 {
@@ -817,14 +533,6 @@ test(
         DB::table("product_usage_guides")->where("id", $id)->delete();
     },
 );
-test(
-    "Rollback does not retain unique lock and lose next committed job",
-    function () {
-        $before = DB::table("jobs")->count();
-        app(AiIndexCoordinator::class)->touch("product", 1);
-        eq(DB::table("jobs")->count(), $before + 1);
-    },
-);
 test("Reference list is cleared when user changes crop", function () {
     $t = app(AiTools::class);
     $t->context = ["crop_id" => 1, "purpose_id" => 1];
@@ -853,40 +561,22 @@ test("Rate limit applies before a second paid model request", function () {
     eq($engine->calls, 1);
     config(["ai.per_minute" => 12]);
 });
-test(
-    "AI provider registers exactly five routes with session and permission middleware",
-    function () use ($app) {
-        $app->instance("files", new \Illuminate\Filesystem\Filesystem());
-        $app->setBasePath(
-            dirname((new ReflectionClass(AiCatalog::class))->getFileName(), 4),
-        );
-        (new \App\Providers\AiServiceProvider($app))->boot();
-        $routes = array_values(
-            array_filter(
-                $app["router"]->getRoutes()->getRoutes(),
-                fn($r) => str_starts_with($r->uri(), "api/v1/ai-"),
-            ),
-        );
-        eq(count($routes), 5);
-        foreach ($routes as $r) {
-            yes(in_array("web", $r->middleware(), true));
-        }
-        $admin = array_values(
-            array_filter(
-                $routes,
-                fn($r) => str_contains($r->uri(), "ai-knowledge"),
-            ),
-        );
-        eq(count($admin), 2);
-        yes(
-            in_array(
-                "permission:ai-knowledge.reindex",
-                $admin[1]->middleware(),
-                true,
-            ),
-        );
-    },
-);
+test("Provider registers three chat routes with session middleware", function () use ($app) {
+    $provider = new \App\Providers\AiServiceProvider($app);
+    $app->instance("env", "testing");
+    $app->instance(\Illuminate\Contracts\Console\Kernel::class, new class {
+        public function registerCommand($command): void {}
+    });
+    $provider->boot();
+    $routes = collect($app["router"]->getRoutes()->getRoutes())->filter(
+        fn ($route) => str_starts_with($route->uri(), "api/v1/ai-"),
+    )->values();
+    eq($routes->count(), 3);
+    yes($routes->every(fn ($route) => in_array('web', $route->middleware(), true)));
+    yes($routes->every(fn ($route) => in_array(\App\Http\Middleware\EnsureUserIsActive::class, $route->middleware(), true)));
+    eq($routes->first()->uri(), 'api/v1/ai-chat/messages');
+});
+
 test(
     "One-tank calculation requires explicit per-tank area basis",
     function () use ($calculator, $calcArgs, $context) {
@@ -911,6 +601,260 @@ test(
         eq($c["amount_min"], "50.000000");
     },
 );
+function fakeGemini(array $answers, array &$seen): void
+{
+    fakeHttp(function ($request) use (&$seen, &$answers) {
+        $seen[] = $request->data();
+        yes(str_ends_with($request->url(), ':generateContent'));
+        yes(!isset($request->data()['tools']));
+        eq($request->data()['generationConfig']['responseMimeType'], 'application/json');
+        if (!$answers) {
+            throw new RuntimeException('Unexpected additional Gemini request.');
+        }
+        $answer = array_shift($answers);
+
+        return Http::response([
+            'candidates' => [[
+                'finishReason' => 'STOP',
+                'content' => ['parts' => [
+                    ['thought' => true, 'text' => 'Fixture internal part'],
+                    ['text' => is_string($answer) ? $answer : json_encode($answer, JSON_UNESCAPED_UNICODE)],
+                ]],
+            ]],
+        ]);
+    });
+}
+
+test('Advisory uses both conditions in MySQL and at most two Gemini requests', function () {
+    $seen = [];
+    fakeGemini([
+        ['intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 1, 'growth_stage_id' => null],
+        ['text' => 'Hướng dẫn của Sản phẩm kiểm thử A (Biến thể kiểm thử A) ghi công dụng Công dụng thử A trên Lúa kiểm thử. Bạn xem cách dùng và nguồn bên dưới nhé.'],
+    ], $seen);
+    $turn = app(AiChatEngine::class)->answer([], 'Lúa kiểm thử cần Công dụng thử A.', null);
+    eq($turn['answer']['status'], 'ok');
+    eq(array_column($turn['answer']['cards'], 'package_id'), [1, 2]);
+    eq($turn['answer']['cards'][0]['max_quantity_per_order'], 3);
+    eq($turn['answer']['cards'][0]['available_to_sell'], 6);
+    eq(array_column($turn['answer']['guides'], 'id'), [1]);
+    eq(count($seen), 2);
+    $given = json_decode($seen[0]['contents'][0]['parts'][0]['text'], true);
+    eq(array_column($given['taxonomy']['crop'], 'id'), [1, 2]);
+    eq(array_column($given['taxonomy']['purpose'], 'id'), [1, 2]);
+    eq(array_column($given['taxonomy']['growth_stage'], 'crop_id'), [1, 2]);
+    yes(str_contains($turn['answer']['text'], 'Công dụng thử A'));
+    $sources = json_decode($seen[1]['contents'][0]['parts'][0]['text'], true);
+    eq($sources['choices'][0]['source'], $turn['answer']['guides'][0]['label_source']);
+});
+
+test('No matching guide returns matched null without a second API call', function () {
+    $seen = [];
+    fakeGemini([['intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 2]], $seen);
+    $result = (new AiChatSessions(app(AiChatEngine::class)))->send(req('sql-miss'), [
+        'client_message_id' => (string) Str::uuid(),
+        'message' => 'Tìm cho Lúa kiểm thử theo Công dụng thử B.',
+    ]);
+    eq($result['status'], 'no_match');
+    yes(array_key_exists('matched', $result));
+    eq($result['matched'], null);
+    eq($result['message']['cards'], []);
+    eq(count($seen), 1);
+});
+
+test('Exact SKU lookup needs neither a crop nor a second model request', function () {
+    $seen = [];
+    fakeGemini([['intent' => 'product_search', 'queries' => ['TEST-A-50']]], $seen);
+    $result = app(AiChatEngine::class)->answer([], 'TEST-A-50 giá bao nhiêu?', null);
+    eq(array_column($result['answer']['cards'], 'package_id'), [2]);
+    eq(count($seen), 1);
+    eq($result['context'], []);
+});
+
+test('Wildcard-looking search is a literal search', function () use ($catalog) {
+    eq($catalog->search('%')['status'], 'no_match');
+});
+
+test('Ambiguous alias needs a choice even if model guessed an ID', function () {
+    $seen = [];
+    fakeGemini([[
+        'intent' => 'product_recommendation', 'crop_id' => 1, 'crop_term' => 'bắp-test',
+        'purpose_id' => 1,
+    ]], $seen);
+    $engine = app(AiChatEngine::class);
+    $turn = $engine->answer([], 'bắp-test với Công dụng thử A', null);
+    eq($turn['answer']['status'], 'needs_clarification');
+    eq($turn['answer']['cards'], []);
+    eq(array_column($turn['answer']['options'], 'id'), [1, 2]);
+    yes(!isset($turn['context']['crop_id']));
+
+    $seen = [];
+    fakeGemini([], $seen);
+    $next = $engine->answer($turn, 'Bắp kiểm thử', [
+        'token' => $turn['answer']['options'][1]['token'],
+    ]);
+    eq($next['answer']['status'], 'no_match');
+    eq($next['context']['crop_id'], 2);
+    eq(count($seen), 0);
+});
+
+test('An inferred purpose without an exact catalog term asks for confirmation', function () {
+    $seen = [];
+    fakeGemini([[
+        'intent' => 'product_recommendation', 'crop_id' => 1,
+        'purpose_id' => 1, 'purpose_term' => 'cụm từ chưa có trong danh mục',
+    ]], $seen);
+    $turn = app(AiChatEngine::class)->answer([], 'Lúa kiểm thử cần cụm từ chưa có trong danh mục.', null);
+    eq($turn['answer']['status'], 'needs_clarification');
+    eq($turn['answer']['options'][0]['kind'], 'purpose');
+    eq($turn['answer']['cards'], []);
+});
+
+test('Mentioning two distinct purposes needs selection even if the model returns the longer one', function () {
+    DB::beginTransaction();
+    try {
+        DB::table('product_purposes')->where('id', 2)->update(['name' => 'Công dụng thử B dài hơn']);
+        $seen = [];
+        fakeGemini([[
+            'intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 2,
+            'purpose_term' => 'Công dụng thử B dài hơn',
+        ]], $seen);
+        $turn = app(AiChatEngine::class)->answer([], 'Lúa kiểm thử nên dùng Công dụng thử A hay Công dụng thử B dài hơn?', null);
+        eq($turn['answer']['status'], 'needs_clarification');
+        eq(array_column($turn['answer']['options'], 'id'), [2, 1]);
+        eq($turn['answer']['cards'], []);
+        eq(count($seen), 1);
+    } finally {
+        DB::rollBack();
+    }
+});
+
+test('The stage catalog uses the crop named in the question', function () {
+    $seen = [];
+    fakeGemini([['intent' => 'catalog_options', 'kind' => 'growth_stage', 'crop_id' => 1]], $seen);
+    $turn = app(AiChatEngine::class)->answer([], 'Có những giai đoạn gì của Lúa kiểm thử?', null);
+    eq($turn['context']['crop_id'], 1);
+    eq(array_column($turn['answer']['options'], 'id'), [1]);
+    eq($turn['answer']['options'][0]['kind'], 'growth_stage');
+    eq(count($seen), 1);
+});
+
+test('A foreign stage or a nonexistent ID cannot become a filter', function () {
+    $seen = [];
+    fakeGemini([[
+        'intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 1,
+        'growth_stage_id' => 2, 'growth_stage_term' => 'Giai đoạn thử 2',
+    ]], $seen);
+    $turn = app(AiChatEngine::class)->answer([], 'Lúa kiểm thử, Công dụng thử A, Giai đoạn thử 2', null);
+    eq($turn['answer']['status'], 'needs_clarification');
+    eq(array_column($turn['answer']['options'], 'id'), [1]);
+    yes(!isset($turn['context']['growth_stage_id']));
+    eq($turn['answer']['cards'], []);
+});
+
+test('Stage-specific guides are candidates with two fields and verified after selection', function () {
+    DB::beginTransaction();
+    try {
+        DB::table('product_usage_guides')->where('id', 1)->update(['growth_stage_scope' => 'specific']);
+        DB::table('product_usage_guide_growth_stages')->insert(['guide_id' => 1, 'growth_stage_id' => 1, 'crop_id' => 1]);
+        $seen = [];
+        fakeGemini([['intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 1]], $seen);
+        $engine = app(AiChatEngine::class);
+        $result = $engine->answer([], 'Lúa kiểm thử cần Công dụng thử A', null);
+        eq($result['answer']['status'], 'needs_clarification');
+        eq(array_column($result['answer']['cards'], 'package_id'), [1, 2]);
+        eq($result['answer']['guides'], []);
+        eq($result['answer']['options'][0]['kind'], 'growth_stage');
+
+        $seen = [];
+        fakeGemini([['text' => 'Mô hình không được tự thêm thông tin vào câu tóm tắt.']], $seen);
+        $next = $engine->answer($result, 'Giai đoạn thử 1', ['token' => $result['answer']['options'][0]['token']]);
+        eq($next['answer']['status'], 'ok');
+        eq($next['context']['growth_stage_id'], 1);
+        eq(array_column($next['answer']['guides'], 'id'), [1]);
+        yes(!str_contains($next['answer']['text'], 'Mô hình'));
+        eq(count($seen), 1);
+    } finally {
+        DB::rollBack();
+    }
+});
+
+test('Ordinal is preserved through changing crops and choosing the missing purpose', function () {
+    $seen = [];
+    fakeGemini([['intent' => 'quantity', 'crop_id' => 1, 'ordinals' => [2], 'area_m2' => '2000']], $seen);
+    $engine = app(AiChatEngine::class);
+    $result = $engine->answer([
+        'context' => ['crop_id' => 2, 'growth_stage_id' => 2],
+        'last_packages' => [3, 1],
+    ], 'Tính loại thứ hai cho Lúa kiểm thử, 2000 m².', null);
+    eq($result['answer']['status'], 'needs_clarification');
+    yes(!isset($result['context']['growth_stage_id']));
+    eq($result['pending_plan']['reference_ids'], [1]);
+
+    $seen = [];
+    fakeGemini([], $seen);
+    $next = $engine->answer($result, 'Công dụng thử A', ['token' => $result['answer']['options'][0]['token']]);
+    eq($next['answer']['status'], 'ok');
+    eq($next['answer']['calculations'][0]['package']['package_id'], 1);
+    eq($next['answer']['calculations'][0]['packages_min'], '1');
+    eq(count($seen), 0);
+});
+
+test('Compare resolves real SKU values and preserves displayed order', function () {
+    $seen = [];
+    fakeGemini([['intent' => 'compare', 'queries' => ['TEST-A-50', 'TEST-A-100']]], $seen);
+    $turn = app(AiChatEngine::class)->answer([], 'So sánh TEST-A-50 và TEST-A-100', null);
+    eq(array_column($turn['answer']['comparison'], 'package_id'), [2, 1]);
+    eq($turn['last_packages'], [2, 1]);
+    eq(count($seen), 1);
+});
+
+test('An admin change is read from MySQL in the next reply', function () {
+    DB::beginTransaction();
+    try {
+        DB::table('product_purposes')->where('id', 1)->update([
+            'name' => 'Công dụng vừa sửa',
+            'aliases' => json_encode(['alias-tức-thời']),
+        ]);
+        $seen = [];
+        fakeGemini([
+            ['intent' => 'product_recommendation', 'crop_id' => 1, 'purpose_id' => 1, 'purpose_term' => 'alias-tức-thời'],
+            ['text' => 'Hướng dẫn của Sản phẩm kiểm thử A (Biến thể kiểm thử A) ghi công dụng Công dụng vừa sửa trên Lúa kiểm thử. Bạn xem cách dùng và nguồn bên dưới nhé.'],
+        ], $seen);
+        $turn = app(AiChatEngine::class)->answer([], 'Lúa kiểm thử cần alias-tức-thời', null);
+        eq($turn['answer']['guides'][0]['purpose'], 'Công dụng vừa sửa');
+        yes(str_contains($turn['answer']['text'], 'Công dụng vừa sửa'));
+    } finally {
+        DB::rollBack();
+    }
+});
+
+test('Malformed Gemini JSON does not become no match', function () {
+    $seen = [];
+    fakeGemini(['{"intent":broken}'], $seen);
+    fault(fn () => app(AiChatEngine::class)->answer([], 'kiểm thử phản hồi sai', null), 'service_unavailable');
+    eq(count($seen), 1);
+});
+
+test('Gemini timeout returns an explicit service failure', function () {
+    fakeHttp(fn () => throw new \Illuminate\Http\Client\ConnectionException('fixture simulated timeout'));
+    fault(fn () => app(AiChatEngine::class)->answer([], 'kiểm thử ngắt kết nối', null), 'service_unavailable');
+});
+
+test('SQL failure is a 503, not a no match reply', function () {
+    $engine = new class extends AiChatEngine {
+        public function __construct() {}
+        public function answer(array $state, string $message, ?array $selected): array
+        {
+            return DB::table('missing_fixture_table')->first();
+        }
+    };
+    $request = req('failed-sql');
+    $request->merge(['client_message_id' => (string) Str::uuid(), 'message' => 'kiểm thử lỗi SQL']);
+    $response = (new \App\Http\Controllers\Client\V1\AiChatController(new AiChatSessions($engine)))->store($request);
+    eq($response->getStatusCode(), 503);
+    eq($response->getData(true)['status'], 'service_unavailable');
+});
+
 $failed = array_values(array_filter($results, fn($r) => !$r["passed"]));
 echo json_encode(
     [

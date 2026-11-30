@@ -10,6 +10,44 @@ class AiCatalog
 {
     public function __construct(private FarmUtilityService $farm) {}
 
+    public function taxonomy(): array
+    {
+        $crops = DB::table('crops')->where('is_active', true)->orderBy('id')
+            ->get(['id', 'name', 'slug', 'aliases']);
+        $purposes = DB::table('product_purposes')->where('is_active', true)->orderBy('id')
+            ->get(['id', 'name', 'slug', 'aliases', 'description']);
+        $stages = DB::table('crop_growth_stages as stage')
+            ->join('crops as crop', 'crop.id', '=', 'stage.crop_id')
+            ->where('stage.is_active', true)->where('crop.is_active', true)
+            ->orderBy('stage.crop_id')->orderBy('stage.sort_order')->orderBy('stage.id')
+            ->get(['stage.id', 'stage.name', 'stage.slug', 'stage.aliases', 'stage.description', 'stage.crop_id']);
+        $categories = DB::table('categories')->orderBy('id')->get(['id', 'category_name as name']);
+
+        $taxonomy = [];
+        foreach (['crop' => $crops, 'purpose' => $purposes, 'growth_stage' => $stages, 'category' => $categories] as $kind => $rows) {
+            $taxonomy[$kind] = $rows->map(function ($row) use ($kind) {
+                $item = ['id' => (int) $row->id, 'kind' => $kind, 'name' => $row->name];
+                if (isset($row->slug)) {
+                    $item['slug'] = $row->slug;
+                    $item['aliases'] = array_values(array_filter(
+                        (array) json_decode($row->aliases ?? '[]', true),
+                        'is_string',
+                    ));
+                }
+                if (isset($row->description)) {
+                    $item['description'] = $this->text($row->description, 500);
+                }
+                if (isset($row->crop_id)) {
+                    $item['crop_id'] = (int) $row->crop_id;
+                }
+
+                return $item;
+            })->all();
+        }
+
+        return $taxonomy;
+    }
+
     public function options(
         string $kind,
         string $search = "",
@@ -180,7 +218,7 @@ class AiCatalog
 
     public function guides(array $context = [])
     {
-        $q = $this->farm->filterGuides($this->farm->guideQuery(true), $context);
+        $q = $this->candidateGuides($context);
         // Nếu khách chưa xác nhận giai đoạn, chỉ có phạm vi nguồn xác nhận "all" là đủ cơ sở đề nghị sử dụng.
         if (
             !empty($context["advisory"]) &&
@@ -189,6 +227,27 @@ class AiCatalog
             $q->where("growth_stage_scope", "all");
         }
         return $q;
+    }
+
+    public function candidateGuides(array $context)
+    {
+        return $this->farm->filterGuides($this->farm->guideQuery(true), $context);
+    }
+
+    public function stageOptions(array $context, array $variantIds, array $taxonomy): array
+    {
+        $guideIds = $this->candidateGuides($context)
+            ->whereIn('variant_id', $variantIds)
+            ->where('growth_stage_scope', 'specific')
+            ->select('product_usage_guides.id');
+        $stageIds = DB::table('product_usage_guide_growth_stages')
+            ->whereIn('guide_id', $guideIds)
+            ->distinct()->pluck('growth_stage_id')->map(fn ($id) => (int) $id)->all();
+
+        return array_values(array_filter(
+            $taxonomy['growth_stage'],
+            fn ($stage) => in_array($stage['id'], $stageIds, true),
+        ));
     }
 
     public function guide(int $id, array $context = []): ?array
@@ -207,6 +266,8 @@ class AiCatalog
             "id" => (int) $g->id,
             "variant_id" => (int) $g->variant_id,
             "product_id" => (int) $g->variant->product_id,
+            "product_name" => $g->variant->product->product_name,
+            "variant_name" => $g->variant->variant_name,
             "crop_id" => (int) $g->crop_id,
             "crop" => $g->crop->name,
             "purpose_id" => (int) $g->purpose_id,
@@ -253,6 +314,9 @@ class AiCatalog
         if (!empty($context["category_id"])) {
             $q->where("ap.category_id", $context["category_id"]);
         }
+        if (isset($context['product_id'])) {
+            $q->where('ap.id', $context['product_id']);
+        }
         if (($context["unit_type"] ?? "any") === "liquid") {
             $q->whereIn("product_packages.unit", ["ml", "l"]);
         }
@@ -266,10 +330,13 @@ class AiCatalog
             $q->where("product_packages.price", "<=", $context["max_price"]);
         }
         if (!empty($context["advisory"])) {
-            $guides = $this->guides($context)->select(
+            $guides = $this->candidateGuides($context)->select(
                 "product_usage_guides.variant_id",
             );
             $q->whereIn("product_packages.variant_id", $guides);
+        }
+        if (isset($context['price_below'])) {
+            $q->where('product_packages.price', '<', $context['price_below']);
         }
         return $q;
     }
@@ -292,6 +359,9 @@ class AiCatalog
             $image = asset("storage/" . ltrim($image, "/"));
         }
         $image = $image && preg_match("~^https?://~i", $image) ? $image : null;
+        $verifiedForUse = !empty($context['advisory']) &&
+            $this->guides($context)->where('variant_id', $p->variant_id)->exists();
+
         return [
             "package_id" => (int) $p->id,
             "product_id" => (int) $p->product_id,
@@ -303,149 +373,77 @@ class AiCatalog
             "unit" => $p->unit,
             "price" => (string) $p->price,
             "available_to_sell" => (int) $p->available_to_sell,
+            "max_quantity_per_order" => $p->max_quantity_per_order,
             "image" => $image,
             "brand" => $p->brand,
             "description" => $this->text($p->description, 2500),
             "usage_instructions" => $this->text($p->usage_instructions, 1800),
             "safety_warning" => $this->text($p->safety_warning, 1500),
-            "reason" => !empty($context["advisory"])
-                ? "Có hướng dẫn phù hợp với điều kiện đang chọn."
-                : "Thông tin hiện tại của cửa hàng.",
+            "reason" => match (true) {
+                $verifiedForUse => 'Có hướng dẫn theo điều kiện đang chọn.',
+                !empty($context['advisory']) => 'Khớp cây và công dụng. Cần đối chiếu giai đoạn trên nhãn trước khi dùng.',
+                default => 'Thông tin hiện tại của cửa hàng.',
+            },
         ];
     }
 
-    public function search(
-        string $term,
-        array $context,
-        string $mode,
-        AiRetrieval $retrieval,
-    ): array {
-        if (
-            isset($context["max_price"]) &&
-            ($context["budget_scope"] ?? "") !== "per_package"
-        ) {
+    public function search(string $term, array $context = [], string $mode = 'keyword'): array
+    {
+        if (isset($context['max_price']) && ($context['budget_scope'] ?? '') !== 'per_package') {
             return [
-                "status" => "needs_clarification",
-                "message" =>
-                    "Ngân sách này cho mỗi quy cách hay tổng tiền cần mua?",
-                "cards" => [],
+                'status' => 'needs_clarification',
+                'message' => ($context['budget_scope'] ?? '') === 'total'
+                    ? 'Để tính theo tổng ngân sách, bạn chọn quy cách và cho mình biết diện tích hoặc lượng nước cần dùng nhé.'
+                    : 'Ngân sách này cho mỗi quy cách hay tổng tiền cần mua?',
+                'cards' => [],
             ];
         }
-        $q = $this->packages($context);
+
+        $query = $this->packages($context);
         $term = trim($term);
-        $keyword = clone $q;
-        if ($term !== "") {
-            $keyword->where(function ($q) use ($term) {
-                $q->where("product_packages.sku", $term)
-                    ->orWhere("ap.product_name", "like", "%" . $term . "%")
-                    ->orWhere("av.variant_name", "like", "%" . $term . "%")
-                    ->orWhere("ap.brand", "like", "%" . $term . "%");
-            });
-        }
-        $order = $mode === "cheaper" ? "price" : "id";
-        $ids = $keyword
-            ->orderBy("product_packages." . $order)
-            ->limit(30)
-            ->pluck("product_packages.id")
-            ->map(fn($id) => (int) $id)
-            ->all();
-        if ($mode === "semantic" && !$ids && !empty($context["advisory"])) {
-            $ids = (clone $q)
-                ->orderBy("product_packages.id")
-                ->limit(30)
-                ->pluck("product_packages.id")
-                ->map(fn($id) => (int) $id)
-                ->all();
-        }
-        if ($term !== "") {
-            $exact = (clone $q)
-                ->where("product_packages.sku", $term)
-                ->pluck("product_packages.id")
-                ->map(fn($id) => (int) $id)
-                ->all();
-            if ($exact) {
-                $ids = $exact;
+        if ($term !== '') {
+            $exactSku = (clone $query)->where('product_packages.sku', $term);
+            if ($exactSku->exists()) {
+                $query = $exactSku;
+            } else {
+                $escaped = strtr($term, ['!' => '!!', '%' => '!%', '_' => '!_']);
+                $like = '%'.preg_replace('/\s+/u', '%', $escaped).'%';
+                $query->where(function ($products) use ($like) {
+                    $products->whereRaw("ap.product_name LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("av.variant_name LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("ap.brand LIKE ? ESCAPE '!'", [$like]);
+                });
             }
         }
-        $vectorIds = [];
-        $degraded = false;
-        if ($mode === "semantic" && $term !== "" && empty($exact)) {
-            try {
-                $vectorIds = $retrieval->packages($term);
-            } catch (AiFault) {
-                $degraded = true;
-            }
+
+        $listed = clone $query;
+        if ($mode === 'cheaper') {
+            $listed->orderBy('product_packages.price');
         }
-        // RRF k=60; điều kiện nghiệp vụ được áp dụng SAU hợp nhất, không dựa vào điểm để xác nhận công dụng.
-        $scores = [];
-        foreach ([$ids, $vectorIds] as $list) {
-            foreach ($list as $i => $id) {
-                $scores[$id] = ($scores[$id] ?? 0) + 1 / (60 + $i + 1);
-            }
-        }
-        arsort($scores, SORT_NUMERIC);
-        $candidates = array_keys($scores);
-        $valid = $this->packages($context)
-            ->whereIn("product_packages.id", $candidates)
-            ->pluck("product_packages.id")
-            ->map(fn($id) => (int) $id)
-            ->all();
-        $candidates = array_values(
-            array_filter(
-                $candidates,
-                fn($id) => in_array((int) $id, $valid, true),
-            ),
-        );
-        if ($mode === "cheaper") {
-            $candidates = $this->packages($context)
-                ->whereIn("product_packages.id", $candidates)
-                ->orderBy("product_packages.price")
-                ->orderBy("product_packages.id")
-                ->pluck("product_packages.id")
-                ->all();
-        }
+        $ids = $listed->orderBy('product_packages.id')->limit(6)->pluck('product_packages.id');
         $cards = [];
-        foreach (array_slice($candidates, 0, 6) as $id) {
-            if ($c = $this->card((int) $id, $context)) {
-                $cards[] = $c;
+        foreach ($ids as $id) {
+            if ($card = $this->card((int) $id, $context)) {
+                $cards[] = $card;
             }
         }
-        $status = $cards
-            ? "ok"
-            : (!empty($context["advisory"])
-                ? "no_verified_match"
-                : "no_match_for_filters");
-        if (
-            $cards &&
-            !array_filter($cards, fn($c) => $c["available_to_sell"] > 0)
-        ) {
-            // Chỉ kết luận hết hàng khi SQL trên TOÀN BỘ tập thỏa bộ lọc xác nhận không còn quy cách nào bán được.
-            $all = $this->packages($context);
-            if ($term !== "" && $mode !== "semantic") {
-                $all->where(
-                    fn($q) => $q
-                        ->where("product_packages.sku", $term)
-                        ->orWhere("ap.product_name", "like", "%" . $term . "%")
-                        ->orWhere("av.variant_name", "like", "%" . $term . "%")
-                        ->orWhere("ap.brand", "like", "%" . $term . "%"),
-                );
-            }
-            if (
-                !DB::query()
-                    ->fromSub($all->toBase(), "all_stock")
-                    ->where("available_to_sell", ">", 0)
-                    ->exists()
-            ) {
-                $status = "out_of_stock";
-            }
+        if (!$cards) {
+            return [
+                'status' => 'no_match',
+                'cards' => [],
+                'message' => 'Cửa hàng chưa có sản phẩm phù hợp với điều kiện bạn chọn.',
+            ];
         }
+
+        $available = collect($cards)->contains(fn ($card) => $card['available_to_sell'] > 0);
+        if (!$available) {
+            $available = DB::query()->fromSub($query->toBase(), 'matching_stock')
+                ->where('available_to_sell', '>', 0)->exists();
+        }
+
         return [
-            "status" => $status,
-            "cards" => $cards,
-            "semantic_degraded" => $degraded,
-            "message" => $degraded
-                ? "Đang tìm bằng danh mục và từ khóa."
-                : null,
+            'status' => $available ? 'ok' : 'out_of_stock',
+            'cards' => $cards,
         ];
     }
 

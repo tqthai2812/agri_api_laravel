@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\FarmUtility\ProductPurposeRequest;
 use App\Http\Resources\ProductPurposeResource;
 use App\Models\ProductPurpose;
-use App\Services\FarmKnowledgeState;
 use Illuminate\Http\{JsonResponse, Request};
 use Illuminate\Routing\Controllers\{HasMiddleware, Middleware};
 use Illuminate\Support\Facades\DB;
@@ -52,7 +51,6 @@ class ProductPurposeController extends Controller implements HasMiddleware
         $purpose = DB::transaction(function () use ($request, $purpose) {
             $purpose = ProductPurpose::query()->lockForUpdate()->findOrFail($purpose->id);
             $purpose->update($request->validated());
-            app(FarmKnowledgeState::class)->purpose($purpose->id);
 
             return $purpose;
         }, 3);

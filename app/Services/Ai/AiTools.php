@@ -22,169 +22,32 @@ class AiTools
 
     public function __construct(
         private AiCatalog $catalog,
-        private AiRetrieval $retrieval,
         private AiQuantityCalculator $calculator,
     ) {}
 
-    public function declarations(): array
+    public function choices(array $rows): array
     {
-        $s = fn(string $description = "") => [
-            "type" => "STRING",
-            "description" => $description,
-        ];
-        $i = fn() => ["type" => "INTEGER"];
-        $a = fn(array $items) => ["type" => "ARRAY", "items" => $items];
-        $ctx = [
-            "type" => "OBJECT",
-            "description" =>
-                "Chỉ cập nhật điều kiện khách đã nói/xác nhận; null để bỏ điều kiện. Đổi cây tự bỏ giai đoạn cũ. Không suy giai đoạn thành công dụng.",
-            "properties" => [
-                "guide_id" => ["type" => "INTEGER", "nullable" => true],
-                "crop_id" => ["type" => "INTEGER", "nullable" => true],
-                "purpose_id" => ["type" => "INTEGER", "nullable" => true],
-                "growth_stage_id" => ["type" => "INTEGER", "nullable" => true],
-                "category_id" => ["type" => "INTEGER", "nullable" => true],
-                "unit_type" => [
-                    "type" => "STRING",
-                    "enum" => ["liquid", "solid", "any"],
-                    "nullable" => true,
-                ],
-                "max_price" => ["type" => "STRING", "nullable" => true],
-                "budget_scope" => [
-                    "type" => "STRING",
-                    "enum" => ["per_package", "total", "unclear"],
-                    "nullable" => true,
-                ],
-            ],
-        ];
-        $defs = [
-            [
-                "get_advisory_options",
-                "Đọc danh mục cây/công dụng/giai đoạn/danh mục sản phẩm. Trả tất cả tên khớp và alias để làm rõ, không tự chọn khi mơ hồ.",
-                [
-                    "kind" => [
-                        "type" => "STRING",
-                        "enum" => [
-                            "crop",
-                            "purpose",
-                            "growth_stage",
-                            "category",
-                        ],
-                    ],
-                    "search" => $s(
-                        "Tên hoặc alias để tìm; chuỗi rỗng để xem danh sách.",
-                    ),
-                    "crop_id" => $i(),
-                ],
-                ["kind"],
-            ],
-            [
-                "set_advisory_context",
-                "Ghi nhớ điều kiện ĐÃ XÁC NHẬN. Đổi cây bỏ giai đoạn cũ; công dụng phải do khách nói riêng. Ngân sách mơ hồ phải hỏi mỗi quy cách hay tổng tiền.",
-                ["patch" => $ctx],
-                ["patch"],
-            ],
-            [
-                "search_products",
-                "Tìm quy cách công khai, giá và tồn bán được hiện tại. advisory=true chỉ khi tư vấn sử dụng theo cây/công dụng; tra tên/SKU chung dùng false. cheaper giữ query đã tìm và bộ lọc. semantic dùng cho mô tả tự nhiên.",
-                [
-                    "query" => $s(),
-                    "advisory" => ["type" => "BOOLEAN"],
-                    "mode" => [
-                        "type" => "STRING",
-                        "enum" => ["keyword", "semantic", "cheaper"],
-                    ],
-                ],
-                ["query", "advisory", "mode"],
-            ],
-            [
-                "get_product_details",
-                "Đọc lại quy cách theo package_id, hoặc thứ tự 1-based trong DANH SÁCH VỪA TRẢ ở Cache. Không dùng vị trí tự suy từ mô tả.",
-                [
-                    "package_id" => $i(),
-                    "ordinal" => $i(),
-                ],
-                [],
-            ],
-            [
-                "get_usage_guide",
-                "Lấy hướng dẫn bật đúng biến thể/cây/công dụng/giai đoạn; không lấy từ các hướng dẫn khác để ghép điều kiện.",
-                [
-                    "variant_id" => $i(),
-                    "guide_id" => $i(),
-                    "page" => $i(),
-                    "method_search" => $s(
-                        "Từ khóa cách dùng để xem đúng nhóm hướng dẫn; khi has_more=true có thể đọc trang tiếp theo.",
-                    ),
-                ],
-                [],
-            ],
-            [
-                "compare_products",
-                "Đọc lại và so sánh từ 2 đến 4 package_id có thật; đọc đúng danh sách khi khách nói hai loại vừa nói.",
-                [
-                    "package_ids" => $a($i()),
-                ],
-                ["package_ids"],
-            ],
-            [
-                "calculate_required_quantity",
-                "Tính bằng code từ guide_id và package_id. Giá trị diện tích m², nước lít dạng chuỗi số dương. Không suy tổng nước từ dung tích bình; thiếu dữ liệu hãy hỏi. Không tự chọn liều ở giữa khoảng.",
-                [
-                    "guide_id" => $i(),
-                    "package_id" => $i(),
-                    "area_m2" => $s(),
-                    "water_l" => $s(),
-                    "area_scope" => [
-                        "type" => "STRING",
-                        "enum" => ["total", "one_tank"],
-                        "description" =>
-                            "Với target=one_tank, chỉ đặt one_tank khi khách xác nhận diện tích phun của riêng một bình.",
-                    ],
-                    "target" => [
-                        "type" => "STRING",
-                        "enum" => ["total", "one_tank"],
-                    ],
-                ],
-                ["guide_id", "package_id", "target"],
-            ],
-            [
-                "finish_response",
-                "Hoàn tất câu trả lời tiếng Việt. Chỉ chọn card/option đã lấy từ công cụ. Backend dựng số liệu/thẻ/nguồn. Không tự điền tên, giá, liều hoặc số tồn vào lời diễn đạt. Nếu thiếu dữ liệu thì hỏi rõ một câu.",
-                [
-                    "text" => $s(),
-                    "status" => [
-                        "type" => "STRING",
-                        "enum" => [
-                            "ok",
-                            "needs_clarification",
-                            "no_catalog_match",
-                            "no_verified_match",
-                            "no_match_for_filters",
-                            "out_of_stock",
-                            "stock_insufficient",
-                            "insufficient_calculation_data",
-                            "out_of_scope",
-                        ],
-                    ],
-                    "package_ids" => $a($i()),
-                    "option_tokens" => $a($s()),
-                ],
-                ["text", "status"],
-            ],
-        ];
-        return array_map(
-            fn($d) => [
-                "name" => $d[0],
-                "description" => $d[1],
-                "parameters" => [
-                    "type" => "OBJECT",
-                    "properties" => (object) $d[2],
-                    "required" => $d[3],
-                ],
-            ],
-            $defs,
-        );
+        $choices = [];
+        foreach (array_slice($rows, 0, 12) as $row) {
+            $option = array_intersect_key($row, array_flip(['id', 'kind', 'name', 'crop_id']));
+            $option['token'] = (string) Str::uuid();
+            $this->options[$option['token']] = $option;
+            $choices[] = $option;
+        }
+
+        return $choices;
+    }
+
+    public function includeMatchingGuides(array $cards): void
+    {
+        $context = $this->context + ['advisory' => true];
+        foreach (array_unique(array_column($cards, 'variant_id')) as $variantId) {
+            $id = $this->catalog->guides($context)
+                ->where('variant_id', $variantId)->orderBy('id')->value('id');
+            if ($id && ($guide = $this->catalog->guide((int) $id, $context))) {
+                $this->guides[$guide['id']] = $guide;
+            }
+        }
     }
 
     public function run(string $name, array $args): array
@@ -199,7 +62,7 @@ class AiTools
             "search_products" => [
                 "query" => "present|string|max:250",
                 "advisory" => "required|boolean",
-                "mode" => "required|in:keyword,semantic,cheaper",
+                "mode" => "required|in:keyword,cheaper",
             ],
             "get_product_details" => [
                 "package_id" => "sometimes|integer|min:1",
@@ -286,12 +149,7 @@ class AiTools
                 $args["search"] ?? "",
                 $args["crop_id"] ?? ($this->context["crop_id"] ?? null),
             );
-            $options = [];
-            foreach ($list as $row) {
-                $row["token"] = (string) Str::uuid();
-                $this->options[$row["token"]] = $row;
-                $options[] = $row;
-            }
+            $options = $this->choices($list);
             return [
                 "status" => $options ? "ok" : "no_catalog_match",
                 "options" => $options,
@@ -318,62 +176,30 @@ class AiTools
                     "Cần xác nhận cây trồng và mục đích sử dụng; không suy từ giai đoạn sinh trưởng.",
                 );
             }
-            if ($args["mode"] === "cheaper") {
-                $this->lastAdvisory = (bool) $args["advisory"];
-            } else {
-                $this->lastAdvisory = (bool) $args["advisory"];
-            }
-            $context = $this->context + ["advisory" => $args["advisory"]];
-            if ($args["mode"] === "cheaper") {
-                $args["query"] = $this->lastQuery;
-                if ($this->lastPackages) {
-                    $old = $this->catalog->card($this->lastPackages[0]);
-                    if (!$old) {
-                        throw new AiFault(
-                            "no_match_for_filters",
-                            "Quy cách vừa xem không còn công khai. Mình cần tìm lại trước khi so sánh giá.",
-                        );
-                    }
-                    if ($old) {
-                        $context["max_price"] =
-                            isset($context["max_price"]) &&
-                            \App\Support\AiDecimal::cmp(
-                                \App\Support\AiDecimal::scaled(
-                                    $context["max_price"],
-                                ),
-                                \App\Support\AiDecimal::scaled($old["price"]),
-                            ) < 0
-                                ? $context["max_price"]
-                                : $old["price"];
-                        $context["budget_scope"] = "per_package";
-                    }
+            $advisory = (bool) $args['advisory'];
+            $context = $this->context + ['advisory' => $advisory];
+            $query = $args['query'];
+            if ($args['mode'] === 'cheaper') {
+                $old = $this->catalog->card($this->lastPackages[0]);
+                if (!$old) {
+                    throw new AiFault('no_match', 'Quy cách vừa xem đã thay đổi. Bạn tìm lại sản phẩm nhé.');
                 }
-            } else {
-                $this->lastQuery = $args["query"];
+                $query = $this->lastQuery;
+                $context['price_below'] = $old['price'];
+                if ($query !== '' && strcasecmp($query, $old['sku']) === 0) {
+                    // Một SKU xác định chỉ có một quy cách. Tìm quy cách khác của cùng sản phẩm.
+                    $context['product_id'] = $old['product_id'];
+                    $query = '';
+                }
             }
-            $result = $this->catalog->search(
-                $args["query"],
-                $context,
-                $args["mode"],
-                $this->retrieval,
-            );
-            $this->lastPackages = array_column($result["cards"], "package_id");
-            if ($args["mode"] === "cheaper" && isset($old)) {
-                $result["cards"] = array_values(
-                    array_filter(
-                        $result["cards"],
-                        fn($c) => \App\Support\AiDecimal::cmp(
-                            \App\Support\AiDecimal::scaled($c["price"], false),
-                            \App\Support\AiDecimal::scaled(
-                                $old["price"],
-                                false,
-                            ),
-                        ) < 0,
-                    ),
-                );
+
+            $result = $this->catalog->search($query, $context, $args['mode']);
+            if ($result['status'] === 'needs_clarification') {
+                return $result;
             }
-            if (!$result["cards"] && $result["status"] === "ok") {
-                $result["status"] = "no_match_for_filters";
+            $this->lastAdvisory = $advisory;
+            if ($args['mode'] === 'keyword') {
+                $this->lastQuery = $query;
             }
             $this->lastPackages = array_column($result["cards"], "package_id");
             foreach ($result["cards"] as $c) {
@@ -527,7 +353,7 @@ class AiTools
         $v = Validator::make($args, [
             "text" => "required|string|max:3500",
             "status" =>
-                "required|in:ok,needs_clarification,no_catalog_match,no_verified_match,no_match_for_filters,out_of_stock,stock_insufficient,insufficient_calculation_data,out_of_scope",
+                "required|in:ok,needs_clarification,no_catalog_match,no_verified_match,no_match,no_match_for_filters,out_of_stock,stock_insufficient,insufficient_calculation_data,out_of_scope",
             "package_ids" => "sometimes|array|max:6",
             "package_ids.*" => "integer|min:1|distinct",
             "option_tokens" => "sometimes|array|max:12",
@@ -553,9 +379,7 @@ class AiTools
             if (
                 $c = $this->catalog->card(
                     $id,
-                    !empty($this->cardContexts[$id]["advisory"])
-                        ? $this->context + ["advisory" => true]
-                        : [],
+                    $this->cardContexts[$id] ?? [],
                 )
             ) {
                 $cards[] = $c;

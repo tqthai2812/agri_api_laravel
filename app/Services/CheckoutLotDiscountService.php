@@ -1,5 +1,4 @@
 <?php
-
 namespace App\Services;
 
 use App\Contracts\Repositories\OrderStockRepositoryInterface;
@@ -16,15 +15,31 @@ final class CheckoutLotDiscountService
 {
     public function __construct(protected OrderStockRepositoryInterface $stock) {}
 
-    /** Read-only simulation, same FEFO and line ordering as actual checkout reservation. */
-    public function bases(Collection $items, Discount $discount, bool $lock): array
+    public function previewInventory(Collection $items): array
     {
-        $lots = $this->stock->lots($items->pluck('package_id')->unique()->all(), $lock);
+        $packageIds = $items->pluck('package_id')->unique()->all();
+
+        return [
+            'lots' => $this->stock->lots($packageIds, false),
+            'state' => InventoryLotReservations::snapshot($packageIds, true, false),
+        ];
+    }
+
+    /** Read-only simulation, same FEFO and line ordering as actual checkout reservation. */
+    public function bases(
+        Collection $items,
+        Discount $discount,
+        bool $lock,
+        ?array $inventory = null
+    ): array {
+        $lots = $inventory['lots']
+            ?? $this->stock->lots($items->pluck('package_id')->unique()->all(), $lock);
         $target = $lots->firstWhere('id', (int) $discount->lot_id);
         if (!$target || !OrderPickingPlan::eligible($target)) {
             $this->fail('Mã xả kho không áp dụng cho sản phẩm đã chọn hoặc lô không còn được bán.');
         }
-        $state = InventoryLotReservations::snapshot($items->pluck('package_id')->all(), true, $lock);
+        $state = $inventory['state']
+            ?? InventoryLotReservations::snapshot($items->pluck('package_id')->all(), true, $lock);
         if ($state['packages'][$target->package_id]['legacy_unallocated_quantity'] > 0) {
             $this->fail('SKU của voucher còn đơn cũ chưa xác định lô. Cần chốt lô các đơn đó trước.');
         }

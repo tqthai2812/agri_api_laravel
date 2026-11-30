@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Client\Checkout;
 
+use App\Services\CartService;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -64,7 +65,7 @@ class CheckoutPreviewRequest extends FormRequest
                 'array',
                 'list',
                 'min:1',
-                'max:100',
+                'max:' . CartService::MAX_CHECKOUT_ITEMS,
             ],
 
             'cart_item_ids.*' => [
@@ -104,6 +105,11 @@ class CheckoutPreviewRequest extends FormRequest
                 'string',
                 'max:255',
             ],
+
+            'voucher_page' => ['sometimes', 'array:scope,page,per_page'],
+            'voucher_page.scope' => ['nullable', Rule::in(['order', 'lot'])],
+            'voucher_page.page' => ['sometimes', 'integer', 'min:1'],
+            'voucher_page.per_page' => ['sometimes', 'integer', 'min:1', 'max:50'],
 
             'receiver_name' => [
                 'nullable',
@@ -169,7 +175,7 @@ class CheckoutPreviewRequest extends FormRequest
             'Vui lòng chọn ít nhất một dòng hàng.',
 
             'cart_item_ids.max' =>
-            'Mỗi lần thanh toán tối đa 100 dòng hàng.',
+            'Mỗi đơn hàng được chọn tối đa ' . CartService::MAX_CHECKOUT_ITEMS . ' dòng hàng.',
 
             'cart_item_ids.*.exists' =>
             'Dòng hàng không thuộc giỏ của bạn hoặc không còn tồn tại.',

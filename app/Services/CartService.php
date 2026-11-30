@@ -14,8 +14,7 @@ use Illuminate\Validation\ValidationException;
 
 class CartService implements CartServiceInterface
 {
-    private const MAX_REQUEST_QUANTITY = 999;
-    private const MAX_STORED_QUANTITY = 2147483647;
+    public const MAX_CHECKOUT_ITEMS = 3;
 
     public function __construct(
         protected CartRepositoryInterface $cartRepository,
@@ -40,7 +39,7 @@ class CartService implements CartServiceInterface
                 'required',
                 'integer',
                 'min:1',
-                'max:' . self::MAX_REQUEST_QUANTITY,
+                'max:' . ProductPackage::MAX_ORDER_QUANTITY,
             ],
         ])->validate();
 
@@ -75,7 +74,7 @@ class CartService implements CartServiceInterface
 
             if (
                 $currentQuantity
-                > self::MAX_STORED_QUANTITY - $quantity
+                > ProductPackage::MAX_ORDER_QUANTITY - $quantity
             ) {
                 $this->fail(
                     'quantity',
@@ -115,7 +114,7 @@ class CartService implements CartServiceInterface
                 'required',
                 'integer',
                 'min:1',
-                'max:' . self::MAX_REQUEST_QUANTITY,
+                'max:' . ProductPackage::MAX_ORDER_QUANTITY,
             ],
         ])->validate();
 
@@ -236,6 +235,22 @@ class CartService implements CartServiceInterface
         ProductPackage $package,
         int $quantity
     ): void {
+        $limit = (int) $package->max_quantity_per_order;
+
+        if ($limit < 1) {
+            $this->fail(
+                'quantity',
+                "SKU {$package->sku} chưa có giới hạn đặt hàng hợp lệ."
+            );
+        }
+
+        if ($quantity > $limit) {
+            $this->fail(
+                'quantity',
+                "SKU {$package->sku} được đặt tối đa {$limit} sản phẩm mỗi đơn."
+            );
+        }
+
         $available = (int) $package->getAttribute('available_to_sell');
 
         if ($available <= 0) {
