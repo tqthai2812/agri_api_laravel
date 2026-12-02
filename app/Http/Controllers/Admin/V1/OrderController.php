@@ -8,6 +8,7 @@ use App\Http\Requests\Admin\Order\UpdateOrderStatusRequest;
 use App\Http\Requests\OrderIndexRequest;
 use App\Http\Resources\OrderResource;
 use App\Models\Order;
+use App\Services\VnpayService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
@@ -24,11 +25,11 @@ class OrderController extends Controller implements HasMiddleware
         return [
             new Middleware(
                 'permission:order.view',
-                only: ['index', 'show', 'statusCounts']
+                only: ['index', 'show', 'statusCounts', 'resolveVnpayUnpaid']
             ),
             new Middleware(
                 'permission:order.update',
-                only: ['updateStatus', 'confirmCodPayment']
+                only: ['updateStatus', 'confirmCodPayment', 'resolveVnpayUnpaid']
             ),
         ];
     }
@@ -90,6 +91,32 @@ class OrderController extends Controller implements HasMiddleware
                     (int) $request->user()->id
                 )
             ),
+        ]);
+    }
+
+    public function resolveVnpayUnpaid(
+        Request $request,
+        Order $order,
+        VnpayService $vnpay
+    ): JsonResponse {
+        $data = $request->validate([
+            'verified_unpaid' => ['required', 'accepted'],
+            'checked_references' => ['required', 'array', 'list', 'min:1'],
+            'checked_references.*' => ['required', 'string', 'distinct:strict', 'max:32'],
+            'note' => ['required', 'string', 'max:1000'],
+        ]);
+        $vnpay->resolveExpiredUnpaid(
+            $order->id,
+            (int) $request->user()->id,
+            $data['checked_references'],
+            trim($data['note'])
+        );
+        $updated = $this->orderService->getById($order->id);
+        abort_unless($updated, 404);
+
+        return response()->json([
+            'message' => 'Đã hủy đơn VNPAY sau đối soát và giải phóng hàng đang giữ.',
+            'data' => new OrderResource($updated),
         ]);
     }
 

@@ -21,6 +21,7 @@ class OrderIndexRequest extends FormRequest
                 Rule::in(['all', 'pending', 'confirmed', 'shipping', 'completed', 'cancelled']),
             ],
             'payment_method' => ['nullable', Rule::in(['COD', 'VNPAY'])],
+            'needs_vnpay_reconciliation' => ['sometimes', 'boolean'],
             'date_from' => ['nullable', 'date_format:Y-m-d'],
             'date_to' => ['nullable', 'date_format:Y-m-d'],
             'page' => ['sometimes', 'integer', 'min:1'],

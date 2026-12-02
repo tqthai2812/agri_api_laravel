@@ -106,6 +106,8 @@ class CheckoutPreviewRequest extends FormRequest
                 'max:255',
             ],
 
+            'payment_method' => ['sometimes', Rule::in(['COD', 'VNPAY'])],
+
             'voucher_page' => ['sometimes', 'array:scope,page,per_page'],
             'voucher_page.scope' => ['nullable', Rule::in(['order', 'lot'])],
             'voucher_page.page' => ['sometimes', 'integer', 'min:1'],

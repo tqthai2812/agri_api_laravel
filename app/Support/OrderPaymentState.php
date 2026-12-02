@@ -31,6 +31,12 @@ final class OrderPaymentState
             && !$review && $paid->isEmpty() && (!$online || $settledUnpaid);
         $canPay = $online && $order->order_status === 'pending'
             && !$review && $paid->isEmpty() && $deadline?->isFuture();
+        $needsReconciliation = $online && $order->order_status === 'pending'
+            && !$review && $paid->isEmpty() && $deadline && !$deadline->isFuture()
+            && !$settledUnpaid;
+        $canResolveUnpaid = $needsReconciliation
+            && $attempts->contains('status', 'pending')
+            && $attempts->where('status', 'pending')->every(fn($p) => filled($p->merchant_reference));
         $next = match ($order->order_status) {
             'pending' => ['confirmed', 'cancelled'],
             'confirmed' => ['shipping', 'cancelled'],
@@ -46,6 +52,8 @@ final class OrderPaymentState
             'payment_expires_at' => $deadline?->toIso8601String(),
             'can_pay' => (bool) $canPay,
             'can_cancel' => $canCancel,
+            'needs_vnpay_reconciliation' => $needsReconciliation,
+            'can_resolve_vnpay_unpaid' => $canResolveUnpaid,
             'allowed_next_statuses' => $next,
         ];
     }

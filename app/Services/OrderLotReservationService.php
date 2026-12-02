@@ -23,11 +23,9 @@ final class OrderLotReservationService
         if ($parents->count() !== $items->count()) $this->fail('Đơn thiếu dữ liệu giữ hàng.');
         foreach ($items as $item) {
             $parent = $parents->get($item->id);
-            if (
-                !$parent || $parent->status !== 'active' || (int) $item->quantity < 1
+            if (!$parent || $parent->status !== 'active' || (int) $item->quantity < 1
                 || (int) $parent->package_id !== (int) $item->package_id
-                || (int) $parent->quantity !== (int) $item->quantity
-            ) {
+                || (int) $parent->quantity !== (int) $item->quantity) {
                 $this->fail('Dữ liệu giữ hàng không khớp dòng đơn.');
             }
         }
@@ -47,14 +45,8 @@ final class OrderLotReservationService
             ->whereIn('a.order_item_id', $items->pluck('id'))
             ->where('d.document_type', 'sale_issue')->where('d.status', 'draft')
             ->orderBy('a.id')->lockForUpdate()->get([
-                'a.order_item_id',
-                'a.lot_id',
-                'a.quantity',
-                'di.package_id',
-                'di.quantity_change',
-                'di.order_item_id as line_item_id',
-                'd.order_id',
-                'd.event_key',
+                'a.order_item_id', 'a.lot_id', 'a.quantity', 'di.package_id', 'di.quantity_change',
+                'di.order_item_id as line_item_id', 'd.order_id', 'd.event_key',
             ]);
         $lotsById = $lots->keyBy('id');
         $existing = [];
@@ -64,13 +56,11 @@ final class OrderLotReservationService
             foreach ($childRows as $row) $map[(int) $row->lot_id] = (int) $row->quantity;
             if (!$map) {
                 foreach ($legacy->where('order_item_id', $item->id) as $row) {
-                    if (
-                        (int) $row->line_item_id !== (int) $item->id
+                    if ((int) $row->line_item_id !== (int) $item->id
                         || (int) $row->package_id !== (int) $item->package_id
                         || (int) $row->quantity_change !== -(int) $item->quantity
                         || (int) $row->order_id !== (int) $item->order_id
-                        || $row->event_key !== 'sale-issue:order:' . $item->order_id
-                    ) {
+                        || $row->event_key !== 'sale-issue:order:' . $item->order_id) {
                         $this->fail('Phiếu soạn cũ không khớp đơn. Cần đối chiếu trước khi bổ sung giữ lô.');
                     }
                     $id = (int) $row->lot_id;
@@ -100,6 +90,23 @@ final class OrderLotReservationService
             // về quỹ phân bổ. Phần giữ của các đơn khác luôn được giữ nguyên.
             foreach ($existing as $map) foreach ($map as $lotId => $quantity) {
                 if (OrderPickingPlan::eligible($lotsById->get($lotId))) $free[$lotId] += $quantity;
+            }
+        }
+
+        // Khi lấy từ quỹ lô tự do, giữ lại sức chứa cho đơn cũ chưa phân bổ lô.
+        $itemsToAllocate = $items->filter(fn($item) => $reallocate || !$existing[(int) $item->id]);
+        foreach ($itemsToAllocate->groupBy('package_id') as $packageId => $group) {
+            $ownUnallocated = (int) $group->sum(
+                fn($item) => $existing[(int) $item->id] ? 0 : (int) $item->quantity
+            );
+            $otherUnallocated = ($state['packages'][$packageId]['legacy_unallocated_quantity'] ?? 0)
+                - $ownUnallocated;
+            if ($otherUnallocated > 0) {
+                $freeQuantity = (int) $lots->where('package_id', $packageId)
+                    ->sum(fn($lot) => $free[(int) $lot->id]);
+                if ($freeQuantity - (int) $group->sum('quantity') < $otherUnallocated) {
+                    $this->fail('Lô tự do còn lại không đủ cho các đơn đang giữ hàng chưa chốt lô.');
+                }
             }
         }
 
@@ -136,8 +143,7 @@ final class OrderLotReservationService
                     ->whereNotIn('lot_id', array_keys($map))->delete();
                 foreach ($map as $lotId => $quantity) {
                     StockReservationLot::updateOrCreate([
-                        'stock_reservation_id' => $parent->id,
-                        'lot_id' => $lotId,
+                        'stock_reservation_id' => $parent->id, 'lot_id' => $lotId,
                     ], ['quantity' => $quantity, 'discounted_quantity' => 0]);
                 }
             }

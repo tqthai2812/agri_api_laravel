@@ -10,6 +10,8 @@ Route::prefix('api/v1')->middleware('api')->group(function () {
     Route::middleware('auth:sanctum')->group(function () {
         Route::post('orders/{order}/confirm-cod-payment', [OrderController::class, 'confirmCodPayment'])
             ->whereNumber('order');
+        Route::post('orders/{order}/vnpay/resolve-unpaid', [OrderController::class, 'resolveVnpayUnpaid'])
+            ->whereNumber('order');
         Route::post('my-orders/{order}/vnpay/pay', [VnpayController::class, 'pay'])
             ->whereNumber('order')->middleware('throttle:6,1');
         Route::post('my-orders/{order}/vnpay/check', [VnpayController::class, 'check'])

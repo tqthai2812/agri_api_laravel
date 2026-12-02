@@ -101,17 +101,18 @@ class CheckoutService implements CheckoutServiceInterface
         $items = $context['items'];
         $subtotal = $context['subtotal_cents'];
         $delivery = $context['delivery'];
+        $method = $data['payment_method'] ?? 'COD';
         $inventory = null;
 
         return $this->voucherAvailability->wallet(
             $filters,
-            function (Discount $discount) use ($user, $items, $subtotal, $delivery, &$inventory): ?string {
+            function (Discount $discount) use ($user, $items, $subtotal, $delivery, $method, &$inventory): ?string {
                 try {
                     if ($inventory === null && $discount->discount_scope === 'lot') {
                         $inventory = $this->lotDiscount->previewInventory($items);
                     }
 
-                    $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, false, $inventory);
+                    $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, false, $method, $inventory);
                     $net = $subtotal - $quote['cents'];
                     $this->assertDeliveryMinimum($delivery, $net);
                     OrderMoney::assertOrderAmount(
@@ -142,6 +143,13 @@ class CheckoutService implements CheckoutServiceInterface
         return DB::transaction(function () use ($user, $data, $method) {
             $summary = $this->buildSummary($user, $data, true);
             $public = $summary['public'];
+            if (!hash_equals($public['checkout_quote'], $data['checkout_quote'] ?? '')) {
+                $this->fail('checkout_quote', 'Thông tin đơn hàng đã thay đổi. Vui lòng kiểm tra và xác nhận lại.');
+            }
+            if ($public['payment_error'] !== null) {
+                $this->fail('payment_method', $public['payment_error']);
+            }
+
             $order = Order::create([
                 'user_id' => $user->id,
                 'note' => $data['note'] ?? null,
@@ -393,6 +401,7 @@ class CheckoutService implements CheckoutServiceInterface
             'total_quantity' => $totalQuantity,
         ] = $this->checkoutContext($user, $data, $lock);
 
+        $method = $data['payment_method'] ?? 'COD';
         $discount = null;
         $discountCents = 0;
         $discountBases = [];
@@ -415,7 +424,7 @@ class CheckoutService implements CheckoutServiceInterface
                 );
             }
 
-            $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, $lock);
+            $quote = $this->quoteDiscount($user, $discount, $items, $subtotal, $lock, $method);
             $discountCents = $quote['cents'];
             $discountBase = $quote['base'];
             if ($quote['lot'] !== null) {
@@ -431,6 +440,33 @@ class CheckoutService implements CheckoutServiceInterface
         $deliveryCents = OrderMoney::cents($delivery->base_price);
         $totalCents = OrderMoney::add($net, $deliveryCents);
         OrderMoney::assertOrderAmount($totalCents);
+        $checkoutQuote = hash_hmac('sha256', json_encode([
+            'user_id' => (int) $user->id,
+            'payment_method' => $method,
+            'address' => $address,
+            'items' => $items->map(fn($item) => [
+                'id' => (int) $item->id,
+                'package_id' => (int) $item->package_id,
+                'quantity' => (int) $item->quantity,
+                'unit_price_cents' => OrderMoney::cents($item->package->price),
+                'discount_base_cents' => $discountBases[(int) $item->id],
+                'discount_quantity' => $discountQuantities[(int) $item->id] ?? 0,
+            ])->all(),
+            'delivery_id' => (int) $delivery->id,
+            'delivery_cents' => $deliveryCents,
+            'discount_id' => $discount?->id,
+            'discount_lot_id' => $discount?->lot_id,
+            'discount_cents' => $discountCents,
+            'total_cents' => $totalCents,
+        ], JSON_THROW_ON_ERROR), (string) config('app.key'));
+
+        $paymentError = null;
+        if ($method === 'VNPAY') {
+            $paymentError = $this->vnpay->enabled()
+                ? $this->vnpay->amountError($totalCents)
+                : 'VNPAY chưa được kích hoạt.';
+        }
+
         $cart->setRelation('items', $items);
         return [
             'cart' => $cart,
@@ -447,6 +483,9 @@ class CheckoutService implements CheckoutServiceInterface
             'delivery_cents' => $deliveryCents,
             'total_cents' => $totalCents,
             'public' => [
+                'checkout_quote' => $checkoutQuote,
+                'payment_error' => $paymentError,
+                'shipping_address' => $address,
                 'cart_item_ids' => $ids,
                 'cart_data' => new CartResource($cart),
                 'subtotal' => (float) OrderMoney::decimal($subtotal),
@@ -491,6 +530,7 @@ class CheckoutService implements CheckoutServiceInterface
         Collection $items,
         int $subtotal,
         bool $lock,
+        string $method,
         ?array $inventory = null
     ): array {
         $scope = $discount->discount_scope ?? 'order';
@@ -527,12 +567,14 @@ class CheckoutService implements CheckoutServiceInterface
             );
         }
 
+        $maximum = min(OrderMoney::cents($discount->max_discount_amount), $base);
+        $scaledDiscount = $base * $percent;
+        // VNPAY làm tròn khoản giảm đến đồng, vẫn giữ giới hạn voucher và tiền hàng.
+        $discountCents = $method === 'VNPAY'
+            ? min(intdiv($scaledDiscount + 5000, 10000), intdiv($maximum, 100)) * 100
+            : min(intdiv($scaledDiscount + 50, 100), $maximum);
         return [
-            'cents' => min(
-                intdiv($base * $percent + 50, 100),
-                OrderMoney::cents($discount->max_discount_amount),
-                $base
-            ),
+            'cents' => $discountCents,
             'base' => $base,
             'lot' => $lot,
         ];

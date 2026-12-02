@@ -134,13 +134,6 @@ class OrderStockService implements OrderStockServiceInterface
     {
         [$items,, $packages] = $this->reservedState($order);
         $lots = $this->repository->lots($packages->keys()->all(), true);
-        $allReservations = $this->repository->activeReservations($packages->keys()->all(), true);
-        foreach ($items->groupBy('package_id') as $packageId => $group) {
-            $valid = (int) $lots->where('package_id', $packageId)
-                ->filter(fn($lot) => $this->eligible($lot))->sum('quantity_on_hand');
-            $held = (int) $allReservations->where('package_id', $packageId)->sum('quantity');
-            if ($valid < $held) $this->fail('Tồn lô hợp lệ không đủ cho lượng đang giữ. Cần xử lý kho hoặc các đơn liên quan trước khi chốt lô.');
-        }
         app(OrderPickingPlan::class)->prepare($order, $items, $lots, $actorId, $reallocate);
     }
 
@@ -159,12 +152,10 @@ class OrderStockService implements OrderStockServiceInterface
         if ($reservations->count() !== $items->count()) $this->fail('Đơn thiếu dữ liệu giữ hàng.');
         foreach ($items as $item) {
             $r = $reservations->get($item->id);
-            if (
-                !$packages->has($item->package_id) || !$r
+            if (!$packages->has($item->package_id) || !$r
                 || !in_array($r->status, ['active', 'released'], true)
                 || (int) $r->package_id !== (int) $item->package_id
-                || (int) $r->quantity !== (int) $item->quantity
-            ) {
+                || (int) $r->quantity !== (int) $item->quantity) {
                 $this->fail('Dữ liệu giữ hàng không khớp hoặc đơn đã xuất kho.');
             }
         }
@@ -183,29 +174,6 @@ class OrderStockService implements OrderStockServiceInterface
         [$items, $reservations, $packages] = $this->reservedState($order);
 
         $lots = $this->repository->lots($packages->keys()->all(), true);
-
-        $allReservations = $this->repository->activeReservations(
-            $packages->keys()->all(),
-            true
-        );
-
-        // Không dùng phần hàng đang giữ cho đơn khác.
-        foreach ($items->groupBy('package_id') as $packageId => $group) {
-            $validQuantity = (int) $lots
-                ->where('package_id', $packageId)
-                ->filter(fn($lot) => $this->eligible($lot))
-                ->sum('quantity_on_hand');
-
-            $reservedQuantity = (int) $allReservations
-                ->where('package_id', $packageId)
-                ->sum('quantity');
-
-            if ($validQuantity < $reservedQuantity) {
-                $this->fail(
-                    'Tồn lô hợp lệ không đủ cho lượng đang giữ. Có thể lô đã hết hạn hoặc bị khóa; cần xử lý kho trước khi giao.'
-                );
-            }
-        }
 
         app(OrderLotReservationService::class)->assign($items, $lots);
         $now = now();

@@ -27,6 +27,18 @@ class VnpayService
             && config('vnpay.hash_secret') && config('vnpay.return_url');
     }
 
+    public function amountError(int $amount): ?string
+    {
+        // vnp_Amount dùng đơn vị 1/100 đồng.
+        if ($amount < 500_000) {
+            return 'VNPAY yêu cầu tổng thanh toán từ 5.000 đ.';
+        }
+        if ($amount % 100 !== 0) {
+            return 'Tổng tiền VNPAY phải là số nguyên đồng. Vui lòng chọn COD hoặc kiểm tra lại đơn.';
+        }
+        return null;
+    }
+
     private function fail(string $message): never
     {
         throw ValidationException::withMessages(['payment' => [$message]]);
@@ -66,8 +78,8 @@ class VnpayService
         $deadline = OrderPaymentState::deadline($order);
         if (!$deadline || !$deadline->isFuture()) $this->fail('Đã hết thời hạn thanh toán.');
         $amount = OrderMoney::cents($order->total_payment);
-        if ($amount < 100 || $amount % 100 !== 0) {
-            $this->fail('VNPAY yêu cầu số tiền dương, nguyên đồng.');
+        if ($error = $this->amountError($amount)) {
+            $this->fail($error);
         }
         $reference = str_replace('-', '', (string) Str::uuid());
         $created = now('Asia/Ho_Chi_Minh')->format('YmdHis');
@@ -131,13 +143,13 @@ class VnpayService
         return $this->apply($payment->id, $data, false);
     }
 
-    private function history(Order $order, string $note): void
+    private function history(Order $order, string $note, ?int $actorId = null): void
     {
         OrderHistory::create([
             'order_id' => $order->id,
             'order_status' => $order->order_status,
             'note' => $note,
-            'created_by' => null,
+            'created_by' => $actorId,
         ]);
     }
 
@@ -342,6 +354,38 @@ class VnpayService
         return array_map(fn($value) => (string) ($value ?? ''), $data);
     }
 
+    public function resolveExpiredUnpaid(int $orderId, int $actorId, array $references, string $note): void
+    {
+        DB::transaction(function () use ($orderId, $actorId, $references, $note) {
+            $order = Order::lockForUpdate()->findOrFail($orderId);
+            $payments = $order->payments()->orderBy('id')->lockForUpdate()->get();
+            if (!OrderPaymentState::of($order, $payments)['can_resolve_vnpay_unpaid']) {
+                $this->fail('Đơn hiện không đủ điều kiện hủy sau đối soát. Vui lòng tải lại chi tiết.');
+            }
+
+            $pending = $payments->where('payment_method', 'VNPAY')->where('status', 'pending');
+            $expected = $pending->pluck('merchant_reference')->sort(SORT_STRING)->values()->all();
+            sort($references, SORT_STRING);
+            if ($expected !== $references) {
+                $this->fail('Danh sách giao dịch cần đối soát đã thay đổi. Vui lòng tải lại chi tiết.');
+            }
+
+            $this->cancelExpiredOrder($order);
+            foreach ($pending as $payment) {
+                $payment->forceFill([
+                    'status' => 'expired',
+                    'failed_reason' => 'Hết hạn. Nhân viên xác nhận VNPAY chưa thu tiền.',
+                ])->save();
+            }
+            $this->history(
+                $order,
+                'Nhân viên hủy đơn VNPAY quá hạn sau khi xác minh chưa thu tiền. Mã tham chiếu '
+                    . implode(', ', $expected) . '. Ghi chú đối soát ' . $note,
+                $actorId
+            );
+        }, 3);
+    }
+
     public function expire(int $orderId): void
     {
         DB::transaction(function () use ($orderId) {
@@ -353,12 +397,17 @@ class VnpayService
             ) return;
             $payments = $order->payments()->orderBy('id')->lockForUpdate()->get();
             if (!OrderPaymentState::of($order, $payments)['can_cancel']) return;
-            $this->stock->release($order);
-            OrderDiscountUsage::releaseForCancellation($order);
-            $order->update(['order_status' => 'cancelled']);
+            $this->cancelExpiredOrder($order);
             $last = $payments->where('payment_method', 'VNPAY')->sortByDesc('id')->first();
             if ($last) $last->forceFill(['status' => 'expired', 'failed_reason' => 'Hết thời hạn thanh toán của đơn.'])->save();
             $this->history($order, 'Hệ thống hủy đơn hết hạn sau khi xác định thanh toán không thành công.');
         }, 3);
+    }
+
+    private function cancelExpiredOrder(Order $order): void
+    {
+        $this->stock->release($order);
+        OrderDiscountUsage::releaseForCancellation($order);
+        $order->update(['order_status' => 'cancelled']);
     }
 }

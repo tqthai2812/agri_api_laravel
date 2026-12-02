@@ -10,6 +10,7 @@ class CheckoutRequest extends CheckoutPreviewRequest
     {
         return array_merge(parent::rules(), [
             'payment_method' => ['required', Rule::in(['COD', 'VNPAY'])],
+            'checkout_quote' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
             'note' => ['nullable', 'string', 'max:1000'],
         ]);
     }
@@ -18,6 +19,8 @@ class CheckoutRequest extends CheckoutPreviewRequest
         return array_merge(parent::messages(), [
             'payment_method.required' => 'Vui lòng chọn phương thức thanh toán.',
             'payment_method.in' => 'Phương thức thanh toán không hợp lệ.',
+            'checkout_quote.required' => 'Vui lòng tính lại đơn hàng trước khi đặt.',
+            'checkout_quote.regex' => 'Mã xác nhận bản tính không hợp lệ. Vui lòng tính lại đơn hàng.',
         ]);
     }
 }

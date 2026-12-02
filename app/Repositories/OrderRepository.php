@@ -50,6 +50,17 @@ class OrderRepository implements OrderRepositoryInterface
                 !empty($filters['payment_method']),
                 fn($q) => $q->where('payment_method', $filters['payment_method'])
             )
+            ->when($userId === null && !empty($filters['needs_vnpay_reconciliation']), fn($q) => $q
+                ->where('payment_method', 'VNPAY')
+                ->where('order_status', 'pending')
+                ->where('payment_expires_at', '<=', now())
+                ->whereNull('payment_review')
+                ->whereDoesntHave('payments', fn($payments) => $payments->where('status', 'paid'))
+                ->where(fn($orders) => $orders
+                    ->whereDoesntHave('payments', fn($payments) => $payments->where('payment_method', 'VNPAY'))
+                    ->orWhereHas('payments', fn($payments) => $payments
+                        ->where('payment_method', 'VNPAY')
+                        ->whereNotIn('status', ['failed', 'expired']))))
             ->when(
                 !empty($filters['date_from']),
                 fn($q) => $q->whereDate('created_at', '>=', $filters['date_from'])
